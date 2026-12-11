@@ -135,6 +135,45 @@ struct AwakeBrokerPolicyTests {
         var missing = releasedVersion1
         missing["DialAwakeProtocolVersion"] = nil
         precondition(AwakeBrokerPolicy.installedVersion(missing) == nil)
+        precondition(DialAwakeBrokerInfo.launchConfiguration["ExitTimeOut"] as? Int == DialAwakeBrokerInfo.exitTimeOut)
+        precondition(DialAwakeBrokerInfo.helperStopSeconds < TimeInterval(DialAwakeBrokerInfo.exitTimeOut))
         print("PASS released older configurations upgrade; newer or altered ones are refused")
+
+        // Broker shutdown: SIGTERM reaches the helper, which restores and exits; the wait is bounded.
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("broker-stop-\(getpid())")
+        try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        func child(_ script: String) throws -> Process {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = ["-c", script]
+            process.currentDirectoryURL = scratch
+            try process.run()
+            let ready = Date().addingTimeInterval(3)
+            while !FileManager.default.fileExists(atPath: scratch.appendingPathComponent("armed").path) && Date() < ready {
+                usleep(10_000)
+            }
+            try FileManager.default.removeItem(at: scratch.appendingPathComponent("armed"))
+            return process
+        }
+        // The helper's own child (its pmset, here a sleep) must not be signalled with it.
+        let helper = try child("trap 'echo restored > restored; exit 0' TERM; /bin/sleep 30 & echo $! > grandchild; "
+                               + "touch armed; while :; do sleep 0.05; done")
+        let grandchild = Int32(try String(contentsOf: scratch.appendingPathComponent("grandchild"), encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines))!
+        precondition(AwakeBrokerPolicy.terminate(helper, within: 3), "helper did not exit on SIGTERM")
+        precondition((try? String(contentsOf: scratch.appendingPathComponent("restored"), encoding: .utf8)) == "restored\n")
+        precondition(kill(grandchild, 0) == 0, "SIGTERM reached the helper's child (process group signalled)")
+        kill(grandchild, SIGKILL)
+        let stubborn = try child("trap '' TERM; touch armed; while :; do sleep 0.05; done")
+        let started = Date()
+        precondition(!AwakeBrokerPolicy.terminate(stubborn, within: 0.3), "an ignored SIGTERM reported as exited")
+        precondition(Date().timeIntervalSince(started) < 2, "shutdown wait was not bounded")
+        kill(stubborn.processIdentifier, SIGKILL); stubborn.waitUntilExit()
+        let finished = Process()
+        finished.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+        try finished.run(); finished.waitUntilExit()
+        precondition(AwakeBrokerPolicy.terminate(finished, within: 0.1))
+        print("PASS broker passes SIGTERM to the helper and waits a bounded time")
     }
 }

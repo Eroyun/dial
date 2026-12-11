@@ -29,6 +29,10 @@ import Foundation
         precondition(SleepSetting.switchAllowed(leftOff: false, dialsLeftover: false))
         precondition(SleepSetting.switchAllowed(leftOff: true, dialsLeftover: true))
         precondition(!SleepSetting.switchAllowed(leftOff: true, dialsLeftover: false))
+        precondition(SleepSetting.recoverableBySwitch(leftOff: true, markerPresent: true, recoveryFailed: false))
+        precondition(!SleepSetting.recoverableBySwitch(leftOff: true, markerPresent: true, recoveryFailed: true))
+        precondition(!SleepSetting.recoverableBySwitch(leftOff: true, markerPresent: false, recoveryFailed: false))
+        precondition(!SleepSetting.recoverableBySwitch(leftOff: false, markerPresent: true, recoveryFailed: false))
         precondition(SleepSetting.markerPresent(at: off.path))
         precondition(!SleepSetting.markerPresent(at: directory.appendingPathComponent("missing").path))
 
@@ -54,6 +58,30 @@ import Foundation
         settle(unavailable)
         precondition(!unavailable.enabled && !unavailable.active, "switch stayed on after setup failed")
         precondition(!unavailable.sleepLeftOff)
+
+        // A Dial leftover the helper cannot recover must not loop on "turn the switch on".
+        let leftover = KeepMacAwake()
+        settle(leftover)
+        leftover.applyLeftover(disabled: true, markerPresent: true)
+        precondition(leftover.leftoverIsDials && leftover.message == SleepSetting.dialsLeftoverMessage)
+        leftover.setEnabled(true)
+        precondition(leftover.enabled, "switch refused Dial's own leftover")
+        leftover.receive(.failed(AwakeSession.failedMessage))
+        settle(leftover)
+        leftover.applyLeftover(disabled: true, markerPresent: true)
+        precondition(leftover.sleepLeftOff && !leftover.leftoverIsDials, "failed recovery still offers the switch")
+        precondition(leftover.message == SleepSetting.leftOffMessage)
+        leftover.setEnabled(true)
+        precondition(!leftover.enabled, "switch let through after recovery failed")
+        // Once sleep is seen restored, a later leftover of Dial's is offered to the switch again.
+        leftover.applyLeftover(disabled: false, markerPresent: false)
+        leftover.applyLeftover(disabled: true, markerPresent: true)
+        precondition(leftover.leftoverIsDials)
+
+        // Failure messages point at the card, never at a bare pmset that would strand the marker.
+        for message in [AwakeSession.failedMessage, AwakeSession.disconnectedMessage] {
+            precondition(message.contains("Restore sleep") && !message.contains("pmset"))
+        }
         print("KeepMacAwakeTests passed")
     }
 }

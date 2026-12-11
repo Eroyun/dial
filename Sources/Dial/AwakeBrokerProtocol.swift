@@ -20,13 +20,20 @@ enum DialAwakeBrokerInfo {
     static let packagedBroker = application + "/Contents/Helpers/DialAwakeBroker"
     static let packagedWorker = application + "/Contents/Helpers/DialAwakeHelper"
     static let stagingPrefix = "/private/var/root/dial-awake."
+    /// launchd's SIGTERM-to-SIGKILL grace (its default is system-defined), and the part of
+    /// it the broker gives a running helper to restore sleep (its pmset is bounded at 5 s).
+    static let exitTimeOut = 15
+    static let helperStopSeconds: TimeInterval = 10
     static let launchConfiguration = launchConfiguration(version: protocolVersion)
-    /// The exact configuration each released version installed. Versions 1 and 2 share a
-    /// shape; a future shape change adds its own case here so older ones stay upgradable.
+    /// The exact configuration each version installed, so older ones stay upgradable.
+    /// Version 2 added an explicit ExitTimeOut for the broker's helper shutdown.
     static func launchConfiguration(version: Int) -> [String: Any] {
-        ["Label": serviceName, "ProgramArguments": [broker, "--daemon"],
-         "MachServices": [serviceName: true], "DialAwakeProtocolVersion": version,
-         "StandardOutPath": "/dev/null", "StandardErrorPath": "/dev/null"]
+        var configuration: [String: Any] = [
+            "Label": serviceName, "ProgramArguments": [broker, "--daemon"],
+            "MachServices": [serviceName: true], "DialAwakeProtocolVersion": version,
+            "StandardOutPath": "/dev/null", "StandardErrorPath": "/dev/null"]
+        if version >= 2 { configuration["ExitTimeOut"] = exitTimeOut }
+        return configuration
     }
 }
 
@@ -72,6 +79,20 @@ enum AwakeBrokerPolicy {
     }
     static func resumable(existing: Data?, expected: Data) -> Bool {
         existing == nil || existing == expected
+    }
+    /// Stops a session helper the way it expects: SIGTERM makes it restore sleep and exit.
+    /// Only the helper is signalled. Process.terminate() signals its whole process group,
+    /// which would also kill a pmset the helper is running, such as its restore.
+    /// Waits at most `timeout` seconds; true when it has exited.
+    static func terminate(_ process: Process, within timeout: TimeInterval) -> Bool {
+        guard process.isRunning else { return true }
+        signalHelper(process)
+        let deadline = Date().addingTimeInterval(timeout)
+        while process.isRunning && Date() < deadline { usleep(20_000) }
+        return !process.isRunning
+    }
+    static func signalHelper(_ process: Process) {
+        if process.isRunning { kill(process.processIdentifier, SIGTERM) }
     }
     static func peer(uid: UInt32, pid: Int32, consoleUID: UInt32?) -> Bool {
         uid != 0 && pid > 0 && consoleUID == uid

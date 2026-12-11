@@ -232,8 +232,9 @@ private func installedPayloadDiffers(brokerHash: Data, workerHash: Data) throws 
 }
 
 /// Replaces an installation made by an older Dial. Only the signer that installed it may
-/// replace it. The service is stopped first (a running helper restores sleep on SIGTERM),
-/// then the payload and, last, the launch configuration are each swapped atomically. A
+/// replace it. The service is stopped first: a version 2 or later broker passes launchd's
+/// SIGTERM to a running helper, which restores sleep (a version 1 broker does not, so its
+/// helper may be left running or killed without a marker). Then the payload and, last, the launch configuration are each swapped atomically. A
 /// crash at any point leaves an older configuration, which the next setup upgrades again;
 /// a current configuration therefore always has a current payload.
 private func upgrade(_ payload: Payload, brokerHash: Data, workerHash: Data, snapshot: String) throws {
@@ -362,11 +363,24 @@ private final class Broker: NSObject, NSXPCListenerDelegate {
     let signingRequirement: String
     var active: Session?
     var pending: (session: Session, socket: String, reply: (Int32) -> Void)?
+    var stopping = false
     init(approved: Data) throws {
         var text: CFString?
         try require(SecRequirementCopyString(requirement(approved), [], &text) == errSecSuccess)
         guard let text else { throw Refusal.unsafe }
         signingRequirement = text as String
+    }
+    /// launchd's SIGTERM (bootout, upgrade, shutdown): the helper runs in its own process
+    /// group, so pass the signal on and give it time to restore sleep before exiting.
+    func shutdown() -> Never {
+        var child: Process?
+        queue.sync {
+            stopping = true
+            child = active?.process
+            if let waiting = pending { pending = nil; waiting.reply(1) }
+        }
+        if let child { _ = AwakeBrokerPolicy.terminate(child, within: Info.helperStopSeconds) }
+        exit(0)
     }
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
         guard AwakeBrokerPolicy.peer(uid: connection.effectiveUserIdentifier,
@@ -394,7 +408,7 @@ private final class Session: NSObject, DialAwakeBrokerProtocol {
     func version(withReply reply: @escaping (Int) -> Void) { reply(Info.protocolVersion) }
     func beginSession(socketPath: String, withReply reply: @escaping (Int32) -> Void) {
         broker.queue.async {
-            guard self.valid, AwakeBrokerPolicy.socketPath(socketPath) else { reply(1); return }
+            guard self.valid, !self.broker.stopping, AwakeBrokerPolicy.socketPath(socketPath) else { reply(1); return }
             if self.broker.active != nil {
                 guard self.broker.active !== self, self.broker.pending == nil else { reply(2); return }
                 self.broker.pending = (self, socketPath, reply)
@@ -409,7 +423,7 @@ private final class Session: NSObject, DialAwakeBrokerProtocol {
             pid: connection.processIdentifier, consoleUID: consoleUID())
     }
     private func start(_ socketPath: String, reply: @escaping (Int32) -> Void) {
-        guard valid, let connection else { reply(1); return }
+        guard valid, !broker.stopping, let connection else { reply(1); return }
         do {
             try trusted(Info.worker, executable: true)
             let process = Process()
@@ -445,7 +459,7 @@ private final class Session: NSObject, DialAwakeBrokerProtocol {
                 self.broker.pending = nil
                 pending.reply(1)
             }
-            if let process = self.process, process.isRunning { process.terminate() }
+            if let process = self.process { AwakeBrokerPolicy.signalHelper(process) }
         }
     }
 }
@@ -468,8 +482,12 @@ private struct DialAwakeBroker {
                 let listener = NSXPCListener(machServiceName: Info.serviceName)
                 listener.setConnectionCodeSigningRequirement(broker.signingRequirement)
                 listener.delegate = broker
+                signal(SIGTERM, SIG_IGN)
+                let termination = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
+                termination.setEventHandler { broker.shutdown() }
+                termination.resume()
                 listener.resume()
-                withExtendedLifetime((listener, broker)) { RunLoop.current.run() }
+                withExtendedLifetime((listener, broker, termination)) { RunLoop.current.run() }
             default: throw Refusal.unsafe
             }
         } catch Refusal.incompatible { exit(78) }

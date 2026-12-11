@@ -59,6 +59,21 @@ How the app uses the marker (`SleepSetting` in `Sources/Dial/KeepMacAwake.swift`
   one administrator prompt. Removing the marker there keeps a restore outside the
   helper from leaving a stale marker behind.
 
+- A Dial leftover that the helper fails to recover (its `pmset` or the read-back
+  fails, so every start ends in `error baseline`) stops being offered to the switch.
+  The card falls back to **Restore sleep** until it sees sleep restored.
+- Session failure messages point at the card, never at a bare `pmset`, because a
+  restore outside Dial would leave the marker behind.
+
+Stopping the broker (version 2): launchd sends SIGTERM on bootout, upgrade and
+shutdown. The broker passes SIGTERM to its running helper and waits up to 10 s for it
+to restore sleep and exit (its `pmset` is bounded at 5 s). The launch configuration
+sets `ExitTimeOut` to 15 s, because launchd's default is system-defined. The broker
+signals only the helper's own process ID. `Process.terminate()` signals the helper's
+whole process group (checked with a probe), which would also kill a `pmset` the
+helper is running, such as its restore. The XPC cancel path also signals only the
+helper now.
+
 Nothing runs at boot: the broker stays on demand (no `RunAtLoad`). After a shutdown
 with keep-awake on, sleep stays off until the user acts on the card. Leftovers from
 helpers before protocol 2 have no marker and need **Restore sleep**.
@@ -91,9 +106,10 @@ replaced only when it changes. It is now 2.
      three payload files.
   2. The new payload is staged and signature-checked next to the live directory.
   3. The service is booted out, and launchd's `print` must confirm it is gone.
-     Setup runs only when the app has no session. What launchd does to a helper
-     still running at bootout (SIGTERM, SIGKILL or orphaned) is unverified. A killed
-     version 1 helper leaves no marker, so its leftover needs **Restore sleep**.
+     Setup runs only when the app has no session. A version 1 broker ignores the
+     helper on bootout. The helper runs in its own process group, so launchd's
+     SIGTERM to the broker does not reach it; it may be left running, or killed
+     without a marker, and then its leftover needs **Restore sleep**.
   4. The payload directory is swapped atomically (`renamex_np RENAME_SWAP`), and the
      old one is deleted.
   5. Last, the launch configuration is swapped atomically.

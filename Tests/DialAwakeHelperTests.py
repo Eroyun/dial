@@ -417,14 +417,17 @@ class HelperTests(unittest.TestCase):
         def hardlink(path):
             (path / "target").touch(mode=0o600)
             os.link(path / "target", path / "marker")
-        for marker in (symlink, unsafe_mode, hardlink, lambda p: (p / "marker").mkdir()):
-            with self.subTest(marker=marker):
-                s = Session(self, state="1 1\n", lock=marker)
-                self.assertEqual(s.line(), "error baseline"); s.finish(self, 1)
-                self.assertEqual(s.writes(), [])
-                self.assertTrue(os.path.lexists(s.path / "marker"))
-                if marker is symlink:
-                    self.assertEqual((s.path / "target").read_text(), "preserve")
+        # Over normal sleep ("0 0") only the marker check refuses; "1 1" is refused anyway.
+        for state in ("0 0\n", "1 1\n"):
+            for marker in (symlink, unsafe_mode, hardlink, lambda p: (p / "marker").mkdir()):
+                with self.subTest(state=state, marker=marker):
+                    s = Session(self, state=state, lock=marker)
+                    self.assertEqual(s.line(), "error baseline"); s.finish(self, 1)
+                    self.assertEqual(s.writes(), [])
+                    self.assertEqual((s.path / "state").read_text(), state)
+                    self.assertTrue(os.path.lexists(s.path / "marker"))
+                    if marker is symlink:
+                        self.assertEqual((s.path / "target").read_text(), "preserve")
 
     def test_check_is_read_only_and_classifies_baseline(self):
         with tempfile.TemporaryDirectory(prefix="dial-awake-check-", dir="/tmp") as directory:

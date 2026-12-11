@@ -123,14 +123,19 @@ final class AwakeSession {
                     // Only fixed protocol messages are shown; root stderr and paths
                     // are deliberately excluded from the user-facing surface.
                     if line.hasPrefix("error") {
-                        report(.failed("Keep-awake failed. Normal sleep restoration is unverified; run sudo pmset -a disablesleep 0 if needed.")); return
+                        report(.failed(AwakeSession.failedMessage)); return
                     }
                     report(.failed("Unexpected helper response. Sleep state is unverified.")); return
                 }
             }
         }
-        report(.failed("Helper disconnected. Sleep restoration is unverified; run sudo pmset -a disablesleep 0 if needed."))
+        report(.failed(AwakeSession.disconnectedMessage))
     }
+
+    /// Point at the card, never at a bare `pmset`: restoring outside Dial would leave the
+    /// helper's ownership marker, and a stale marker could later undo someone else's setting.
+    static let failedMessage = "Keep-awake stopped with an error. If sleep is still off, use Restore sleep in Dial."
+    static let disconnectedMessage = "Helper disconnected. If sleep is still off, use Restore sleep in Dial."
 
     private func sendLine(_ text: String, to fd: Int32) -> Bool {
         let bytes = Array((text + "\n").utf8)
