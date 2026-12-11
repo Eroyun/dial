@@ -3,9 +3,10 @@ import SwiftUI
 import Security
 import IOKit.pwr_mgt
 
-/// Nothing is saved: every launch starts with the switch off and normal sleep, so
-/// closing Dial always gives sleep back. Administrator authorization belongs to the
-/// root-owned helper installation, never to a saved password or app session.
+/// Nothing is saved: every launch starts with the switch off, so closing Dial gives
+/// sleep back. If sleep was left off anyway (Dial or the Mac went down while the switch
+/// was on), the card says so and offers Restore sleep. Administrator authorization
+/// belongs to the root-owned helper installation, never to a saved password or app session.
 @MainActor @Observable
 final class KeepMacAwake {
     static let shared = KeepMacAwake()
@@ -13,6 +14,8 @@ final class KeepMacAwake {
     private(set) var busy = false
     private(set) var enabled = false
     private(set) var message = "Off"
+    /// Sleep is turned off system-wide while no session of Dial's holds it.
+    private(set) var sleepLeftOff = false
     private var session: AwakeSession?
     private var screen = ScreenAwakeAssertion()
     private var terminationObserver: NSObjectProtocol?
@@ -21,10 +24,48 @@ final class KeepMacAwake {
         terminationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { [weak self] _ in MainActor.assumeIsolated { self?.session?.stop() } }
+        checkLeftover()
+    }
+
+    /// Reads the system sleep setting with the bundled helper's unprivileged, read-only
+    /// `--check`. Only shows the leftover state while Dial holds no session itself.
+    func checkLeftover(then done: (@MainActor (Bool?) -> Void)? = nil) {
+        let checker = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/DialAwakeHelper")
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let disabled = SleepSetting.disabled(checker: checker)
+            Task { @MainActor in
+                guard let self, self.session == nil, !self.busy else { return }
+                let wasLeftOff = self.sleepLeftOff
+                self.sleepLeftOff = disabled == true
+                if self.sleepLeftOff { self.enabled = false; self.message = SleepSetting.leftOffMessage }
+                else if wasLeftOff { self.message = "Off" }
+                done?(disabled)
+            }
+        }
+    }
+
+    /// Clears a leftover `SleepDisabled` with one administrator prompt. Never runs while
+    /// Dial's own session holds sleep off; that session restores sleep itself.
+    func restoreSleep() {
+        guard !busy, session == nil else { return }
+        busy = true
+        message = "Restoring normal sleep…"
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let ok = SleepSetting.runAsAdministrator("/usr/bin/pmset -a disablesleep 0")
+            Task { @MainActor in
+                guard let self else { return }
+                self.busy = false
+                log("keep-awake restore leftover sleep -> \(ok ? "ok" : "failed")")
+                self.checkLeftover { disabled in
+                    if disabled == false { self.message = "Off • normal sleep restored" }
+                    else if !ok { self.message = "Restore was cancelled. " + SleepSetting.leftOffMessage }
+                }
+            }
+        }
     }
 
     func setEnabled(_ value: Bool) {
-        guard !busy else { return }
+        guard !busy, !(value && sleepLeftOff) else { return }
         enabled = value
         if value { start(allowInstallation: true) }
         else if let session {
@@ -44,7 +85,7 @@ final class KeepMacAwake {
                 if available { self.beginSession() }
                 else if allowInstallation { self.installHelper() }
                 else {
-                    self.busy = false
+                    self.busy = false; self.enabled = false
                     self.message = "Helper setup is needed to resume."
                 }
             }
@@ -54,23 +95,17 @@ final class KeepMacAwake {
     private func installHelper() {
         let command: String
         do { command = try Self.installationCommand() }
-        catch { busy = false; message = "Keep-awake setup requires a consistently signed Dial build."; return }
+        catch {
+            busy = false; enabled = false
+            message = "Keep-awake setup requires a consistently signed Dial build."; return
+        }
         message = "One-time administrator setup…"
-        let script = "do shell script \(AwakeSession.appleScriptQuote(command)) with administrator privileges"
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let installer = Process()
-            installer.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            installer.arguments = ["-e", script]
-            installer.standardOutput = FileHandle.nullDevice
-            installer.standardError = FileHandle.nullDevice
-            var success = false
-            do { try installer.run(); installer.waitUntilExit(); success = installer.terminationStatus == 0 }
-            catch { }
-            let installed = success
+            let installed = SleepSetting.runAsAdministrator(command)
             Task { @MainActor in
                 guard let self else { return }
                 if installed { self.start(allowInstallation: false) }
-                else { self.busy = false; self.message = "Helper setup was cancelled or failed." }
+                else { self.busy = false; self.enabled = false; self.message = "Helper setup was cancelled or failed." }
             }
         }
     }
@@ -120,22 +155,61 @@ final class KeepMacAwake {
         newSession.start()
     }
 
-    private func receive(_ event: AwakeSession.Event) {
+    /// Internal for tests. Every end of a session turns the switch off, so the switch
+    /// never claims protection that is not running.
+    func receive(_ event: AwakeSession.Event) {
         switch event {
         case .active:
             active = true; busy = false
             screen.hold()
             message = screen.held ? "On • no sleep, screen stays on" : "On • sleep disabled, screen may still turn off"
         case .stopped:
-            active = false; busy = false; session = nil; screen.release()
+            active = false; busy = false; enabled = false; session = nil; screen.release()
             message = "Off • normal sleep restored"
         case .cancelled:
-            active = false; busy = false; session = nil; screen.release()
+            active = false; busy = false; enabled = false; session = nil; screen.release()
             message = "Off"
         case .failed(let detail):
-            active = false; busy = false; session = nil; screen.release()
+            active = false; busy = false; enabled = false; session = nil; screen.release()
             message = detail
+            log("keep-awake failed: \(detail)")
+            // A refused start ("sleep already off") or an unverified restore can leave
+            // sleep disabled; say so and offer Restore sleep instead of a dead end.
+            checkLeftover()
         }
+    }
+}
+
+enum SleepSetting {
+    static let leftOffMessage = "Sleep is still turned off, so this Mac never sleeps. Restore sleep to fix it."
+
+    /// The helper's `--check` exit status: 0 false, 2 true, anything else unknown.
+    static func disabled(exitStatus: Int32) -> Bool? {
+        exitStatus == 0 ? false : exitStatus == 2 ? true : nil
+    }
+
+    static func disabled(checker: URL) -> Bool? {
+        let process = Process()
+        process.executableURL = checker
+        process.arguments = ["--check"]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return nil }
+        let deadline = Date().addingTimeInterval(3)
+        while process.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
+        if process.isRunning { process.terminate(); return nil }
+        return process.terminationReason == .exit ? disabled(exitStatus: process.terminationStatus) : nil
+    }
+
+    /// One macOS administrator prompt for a fixed command; the password is never seen or kept.
+    static func runAsAdministrator(_ command: String) -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", "do shell script \(AwakeSession.appleScriptQuote(command)) with administrator privileges"]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do { try process.run(); process.waitUntilExit() } catch { return false }
+        return process.terminationReason == .exit && process.terminationStatus == 0
     }
 }
 
@@ -172,11 +246,17 @@ struct KeepMacAwakeCard: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 4)
-            Toggle("Keep Mac awake", isOn: Binding(
-                get: { control.enabled }, set: { control.setEnabled($0) }
-            )).labelsHidden().toggleStyle(.switch).controlSize(.small)
-                .disabled(control.busy)
+            if control.sleepLeftOff {
+                Button("Restore sleep") { control.restoreSleep() }
+                    .controlSize(.small).disabled(control.busy)
+            } else {
+                Toggle("Keep Mac awake", isOn: Binding(
+                    get: { control.enabled }, set: { control.setEnabled($0) }
+                )).labelsHidden().toggleStyle(.switch).controlSize(.small)
+                    .disabled(control.busy)
+            }
         }.padding(12).card()
+        .onAppear { control.checkLeftover() }
         .help("Keeps this Mac and its screen awake while Dial runs, so it never sleeps or locks, even with its lid closed and nothing connected. Uses battery. Turn off before carrying in a bag.")
     }
 }
