@@ -1,8 +1,9 @@
 # Keep Mac awake: helper updates and leftover recovery
 
-Design note, 2026-12-11. Covers the root side of keep-awake. The app side (the switch
-turning off on failure, and the **Restore sleep** button) is 0.3.4, on branch
-`claude/great-mayer-aa0f6f`, which is not merged yet.
+Design note, 2026-12-11. Covers the root side of keep-awake. The app side is 0.3.4:
+the switch turns off on failure, the card detects sleep left off (with the helper's
+unprivileged `--check`), and it offers **Restore sleep** or, for Dial's own
+leftover, the switch.
 
 ## Problem
 
@@ -46,27 +47,27 @@ sleep is Dial's own leftover.
 - `/var/db`, not `/var/run`: `/var/run` is cleared at boot, while the leftover
   `SleepDisabled` survives a shutdown.
 
-Recovery runs when keep-awake is next turned on. Nothing runs at boot: the broker stays
-on demand (no `RunAtLoad`), so after a shutdown with keep-awake on, sleep stays
-disabled until the next keep-awake start, or until **Restore sleep** is used.
-Leftovers from helpers before protocol 2 have no marker and still need
-**Restore sleep**.
+How the app uses the marker (`SleepSetting` in `Sources/Dial/KeepMacAwake.swift`):
 
-Open decision: a stale marker over someone else's setting. When sleep is restored
-outside Dial (`pmset`, or 0.3.4's **Restore sleep**, which runs `pmset` only), the
-marker stays. If another tool then disables sleep before Dial's next keep-awake start,
-that start restores sleep and so changes a setting Dial did not make. It needs: a
-leftover, then a restore outside Dial, then another writer, then turning on keep-awake.
-Rarer sources: a crash between writing the marker and the first enable, or a failed
-marker removal. The main source closes if **Restore sleep** also removes the marker.
+- `/var/db` is world-readable, so the app sees whether the marker exists without
+  root and without reading it. A test keeps the app's path equal to the helper's.
+- Sleep left off and the marker present: the card says an earlier Dial session left
+  sleep off and lets the switch through. Turning it on makes the helper recover
+  before `ready` (no password). Turning it off then restores normal sleep.
+- Sleep left off and no marker: the switch is blocked (the helper would refuse
+  too), and **Restore sleep** runs `pmset -a disablesleep 0 && rm -f <marker>` with
+  one administrator prompt. Removing the marker there keeps a restore outside the
+  helper from leaving a stale marker behind.
 
-Interaction with 0.3.4: that app blocks the switch and shows only **Restore sleep**
-whenever `--check` reports sleep disabled. With both merged, a leftover is cleared by
-**Restore sleep** (one administrator prompt), and the helper's own recovery runs only
-when the setting reads as persisted-on with the kernel reset (`--check` reports
-unknown). Letting the switch through when the leftover is Dial's (the marker exists:
-`/var/db` is world-readable, so the app can see the file without reading it) would
-recover without a prompt.
+Nothing runs at boot: the broker stays on demand (no `RunAtLoad`). After a shutdown
+with keep-awake on, sleep stays off until the user acts on the card. Leftovers from
+helpers before protocol 2 have no marker and need **Restore sleep**.
+
+Remaining stale-marker risk: a marker over normal sleep is cleared, without writing,
+by the next session. It is harmful only if another tool disables sleep before then.
+It arises from a crash between writing the marker and the first enable, a failed
+marker removal, or a manual `pmset -a disablesleep 0` outside Dial. In that case the
+next keep-awake start restores sleep, changing a setting Dial did not make.
 
 ## Updating installed helpers
 

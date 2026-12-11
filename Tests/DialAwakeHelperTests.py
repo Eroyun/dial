@@ -476,5 +476,20 @@ class PayloadVersionTests(unittest.TestCase):
             "above in Tools/DialAwakePayload.version.")
 
 
+class MarkerPathTests(unittest.TestCase):
+    """The app decides whether a leftover is Dial's from the helper's marker path."""
+
+    def test_app_and_helper_use_the_same_marker_path(self):
+        import re
+        helper = re.findall(r'^#define MARKER_PATH "([^"]*)"$',
+                            (ROOT / "Tools/DialAwakeHelper.c").read_text(), re.M)
+        production = [path for path in helper if path.startswith("/")]
+        app = re.findall(r'^\s*static let markerPath = "([^"]*)"$',
+                         (ROOT / "Sources/Dial/KeepMacAwake.swift").read_text(), re.M)
+        self.assertEqual(len(production), 1, helper)
+        self.assertEqual(len(app), 1, app)
+        self.assertEqual(app[0], production[0])
+
+
 if __name__ == "__main__":
     unittest.main()
