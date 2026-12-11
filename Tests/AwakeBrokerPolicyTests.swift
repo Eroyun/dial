@@ -94,7 +94,8 @@ struct AwakeBrokerPolicyTests {
         print("PASS root ownership, modes, file types, hardlinks and ACL refusal")
 
         precondition(AwakeBrokerPolicy.compatible(DialAwakeBrokerInfo.launchConfiguration))
-        for (key, value) in [("DialAwakeProtocolVersion", 2 as Any),
+        for (key, value) in [("DialAwakeProtocolVersion", DialAwakeBrokerInfo.protocolVersion + 1 as Any),
+                             ("DialAwakeProtocolVersion", 1 as Any),
                              ("ProgramArguments", ["/tmp/worker", "--daemon"] as Any),
                              ("KeepAlive", true as Any)] {
             var changed = DialAwakeBrokerInfo.launchConfiguration
@@ -109,5 +110,31 @@ struct AwakeBrokerPolicyTests {
         precondition(NSDictionary(dictionary: dictionary).isEqual(to: DialAwakeBrokerInfo.launchConfiguration))
         precondition(dictionary["RunAtLoad"] == nil && dictionary["KeepAlive"] == nil)
         print("PASS protocol compatibility and exact on-demand launch configuration")
+
+        // Upgrade: only configurations Dial itself installed, current or older, are recognized.
+        let current = DialAwakeBrokerInfo.protocolVersion
+        precondition(current >= 2)
+        precondition(AwakeBrokerPolicy.installedVersion(DialAwakeBrokerInfo.launchConfiguration) == current)
+        for version in 1...current {
+            precondition(AwakeBrokerPolicy.installedVersion(DialAwakeBrokerInfo.launchConfiguration(version: version)) == version)
+        }
+        let releasedVersion1: [String: Any] = [
+            "Label": "io.github.eroyun.dial.awake",
+            "ProgramArguments": ["/Library/PrivilegedHelperTools/io.github.eroyun.dial.awake/DialAwakeBroker", "--daemon"],
+            "MachServices": ["io.github.eroyun.dial.awake": true], "DialAwakeProtocolVersion": 1,
+            "StandardOutPath": "/dev/null", "StandardErrorPath": "/dev/null"]
+        precondition(AwakeBrokerPolicy.installedVersion(releasedVersion1) == 1)
+        precondition(!AwakeBrokerPolicy.compatible(releasedVersion1))
+        for (key, value) in [("DialAwakeProtocolVersion", current + 1 as Any), ("DialAwakeProtocolVersion", 0 as Any),
+                             ("DialAwakeProtocolVersion", "1" as Any), ("DialAwakeProtocolVersion", true as Any),
+                             ("ProgramArguments", ["/tmp/broker", "--daemon"] as Any), ("RunAtLoad", true as Any)] {
+            var changed = releasedVersion1
+            changed[key] = value
+            precondition(AwakeBrokerPolicy.installedVersion(changed) == nil)
+        }
+        var missing = releasedVersion1
+        missing["DialAwakeProtocolVersion"] = nil
+        precondition(AwakeBrokerPolicy.installedVersion(missing) == nil)
+        print("PASS released older configurations upgrade; newer or altered ones are refused")
     }
 }

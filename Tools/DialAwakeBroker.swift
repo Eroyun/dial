@@ -122,8 +122,10 @@ private func readFile(_ path: String, maximum: Int) throws -> Data {
     return result
 }
 
-/// Never replaces an existing inode. Temporary files are created in the trusted root directory.
-private func publish(_ data: Data, to path: String, mode: mode_t) throws {
+/// Never replaces an existing inode unless `replacing` names a file already validated by
+/// the caller; then it is swapped out atomically and removed. Temporary files are created
+/// in the trusted root directory.
+private func publish(_ data: Data, to path: String, mode: mode_t, replacing: Bool = false) throws {
     let temporary = URL(fileURLWithPath: path).deletingLastPathComponent().path + "/.install-" + UUID().uuidString
     let fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
     try require(fd >= 0)
@@ -138,7 +140,7 @@ private func publish(_ data: Data, to path: String, mode: mode_t) throws {
         }
     }
     try require(fchown(fd, 0, 0) == 0 && fchmod(fd, mode) == 0 && fsync(fd) == 0)
-    try require(renamex_np(temporary, path, UInt32(RENAME_EXCL)) == 0)
+    try require(renamex_np(temporary, path, UInt32(replacing ? RENAME_SWAP : RENAME_EXCL)) == 0)
 }
 
 private func launchctl(_ arguments: [String]) throws -> Bool {
@@ -165,19 +167,79 @@ private func installedPayloadRequirement() throws -> Data {
     return approved
 }
 
-private func validatePlist() throws {
+/// nil when no launch configuration is installed. A newer (downgrade) or altered one is
+/// incompatible and never replaced.
+private func installedVersion() throws -> Int? {
+    if try absent(Info.plist) { return nil }
     try trusted(Info.plist)
     let data = try readFile(Info.plist, maximum: 65536)
     let plist = try PropertyListSerialization.propertyList(from: data, format: nil)
     guard let dictionary = plist as? [String: Any],
-          dictionary["DialAwakeProtocolVersion"] as? Int == Info.protocolVersion else { throw Refusal.incompatible }
-    try require(AwakeBrokerPolicy.compatible(dictionary))
+          let version = AwakeBrokerPolicy.installedVersion(dictionary) else { throw Refusal.incompatible }
+    return version
+}
+
+private func validatePlist() throws {
+    guard try installedVersion() == Info.protocolVersion else { throw Refusal.incompatible }
 }
 
 private func installedRequirement() throws -> Data {
     let approved = try installedPayloadRequirement()
     try validatePlist()
     return approved
+}
+
+private typealias Payload = [(name: String, data: Data, mode: mode_t)]
+
+/// A complete, verified payload directory under the trusted parent, not yet live.
+private func stage(_ payload: Payload, brokerHash: Data, workerHash: Data) throws -> String {
+    let staging = "/Library/PrivilegedHelperTools/.dial-awake-" + UUID().uuidString
+    try require(mkdir(staging, 0o700) == 0)
+    do {
+        try require(chown(staging, 0, 0) == 0 && chmod(staging, 0o700) == 0)
+        for item in payload { try publish(item.data, to: staging + "/" + item.name, mode: item.mode) }
+        try require(signingHash(staticCode(staging + "/DialAwakeBroker")) == brokerHash)
+        try require(signingHash(staticCode(staging + "/DialAwakeHelper")) == workerHash)
+        try require(chmod(staging, 0o755) == 0)
+        return staging
+    } catch {
+        try? FileManager.default.removeItem(atPath: staging)
+        throw error
+    }
+}
+
+private func stopService() throws {
+    let target = "system/" + Info.serviceName
+    guard try launchctl(["print", target]) else { return }
+    _ = try launchctl(["bootout", target])
+    for _ in 0..<50 {
+        if try !launchctl(["print", target]) { return }
+        usleep(100_000)
+    }
+    throw Refusal.unsafe
+}
+
+/// Replaces an installation made by an older Dial. Only the signer that installed it may
+/// replace it. The service is stopped first (a running helper restores sleep on SIGTERM),
+/// then the payload and, last, the launch configuration are each swapped atomically. A
+/// crash at any point leaves an older configuration, which the next setup upgrades again;
+/// a current configuration therefore always has a current payload.
+private func upgrade(_ payload: Payload, brokerHash: Data, workerHash: Data, snapshot: String) throws {
+    if try !absent(Info.helperDirectory) {
+        let old = try installedPayloadRequirement()
+        _ = try staticCode(snapshot, requirement: requirement(old))
+        let names = try FileManager.default.contentsOfDirectory(atPath: Info.helperDirectory)
+        try require(Set(names) == Set(payload.map(\.name)))
+        let staging = try stage(payload, brokerHash: brokerHash, workerHash: workerHash)
+        // After the swap the staging path holds the old payload; it is removed either way.
+        defer { try? FileManager.default.removeItem(atPath: staging) }
+        try stopService()
+        try require(renamex_np(staging, Info.helperDirectory, UInt32(RENAME_SWAP)) == 0)
+    } else {
+        try stopService()
+    }
+    let plist = try PropertyListSerialization.data(fromPropertyList: Info.launchConfiguration, format: .xml, options: 0)
+    try publish(plist, to: Info.plist, mode: 0o644, replacing: true)
 }
 
 private func install(snapshot: String) throws {
@@ -209,25 +271,22 @@ private func install(snapshot: String) throws {
     let helpers = snapshot + "/Contents/Helpers/"
     let brokerHash = try signingHash(staticCode(helpers + "DialAwakeBroker"))
     let workerHash = try signingHash(staticCode(helpers + "DialAwakeHelper"))
-    let payload: [(name: String, data: Data, mode: mode_t)] = [
+    let payload: Payload = [
         ("DialAwakeBroker", try readFile(helpers + "DialAwakeBroker", maximum: 32 * 1024 * 1024), 0o755),
         ("DialAwakeHelper", try readFile(helpers + "DialAwakeHelper", maximum: 32 * 1024 * 1024), 0o755),
         ("app.requirement", approved, 0o644)
     ]
-    let plistMissing = try absent(Info.plist)
-    if !plistMissing { try validatePlist() }
+    let plistVersion = try installedVersion()
+    let plistMissing = plistVersion == nil
+    if let plistVersion, plistVersion < Info.protocolVersion {
+        try upgrade(payload, brokerHash: brokerHash, workerHash: workerHash, snapshot: snapshot)
+    }
 
     if try absent(Info.helperDirectory) {
         // Publish the entire payload in one exclusive rename. A crash before that
         // cannot leave a partly installed live directory.
-        let staging = "/Library/PrivilegedHelperTools/.dial-awake-" + UUID().uuidString
-        try require(mkdir(staging, 0o700) == 0)
+        let staging = try stage(payload, brokerHash: brokerHash, workerHash: workerHash)
         defer { try? FileManager.default.removeItem(atPath: staging) }
-        try require(chown(staging, 0, 0) == 0 && chmod(staging, 0o700) == 0)
-        for item in payload { try publish(item.data, to: staging + "/" + item.name, mode: item.mode) }
-        try require(signingHash(staticCode(staging + "/DialAwakeBroker")) == brokerHash)
-        try require(signingHash(staticCode(staging + "/DialAwakeHelper")) == workerHash)
-        try require(chmod(staging, 0o755) == 0)
         if renamex_np(staging, Info.helperDirectory, UInt32(RENAME_EXCL)) != 0 {
             // Another installer may have won. Validate it below; never replace it.
             try require(errno == EEXIST || errno == ENOTEMPTY)

@@ -7,7 +7,10 @@ import Foundation
 
 enum DialAwakeBrokerInfo {
     static let serviceName = "io.github.eroyun.dial.awake"
-    static let protocolVersion = 1
+    /// Installed helpers are replaced only when this changes: bump it for any helper,
+    /// broker or launch-configuration change that must reach existing installations
+    /// (each bump costs users one administrator prompt). 2: ownership marker recovery.
+    static let protocolVersion = 2
     static let application = "/Applications/Dial.app"
     static let helperDirectory = "/Library/PrivilegedHelperTools/" + serviceName
     static let broker = helperDirectory + "/DialAwakeBroker"
@@ -17,11 +20,14 @@ enum DialAwakeBrokerInfo {
     static let packagedBroker = application + "/Contents/Helpers/DialAwakeBroker"
     static let packagedWorker = application + "/Contents/Helpers/DialAwakeHelper"
     static let stagingPrefix = "/private/var/root/dial-awake."
-    static let launchConfiguration: [String: Any] = [
-        "Label": serviceName, "ProgramArguments": [broker, "--daemon"],
-        "MachServices": [serviceName: true], "DialAwakeProtocolVersion": protocolVersion,
-        "StandardOutPath": "/dev/null", "StandardErrorPath": "/dev/null"
-    ]
+    static let launchConfiguration = launchConfiguration(version: protocolVersion)
+    /// The exact configuration each released version installed. Versions 1 and 2 share a
+    /// shape; a future shape change adds its own case here so older ones stay upgradable.
+    static func launchConfiguration(version: Int) -> [String: Any] {
+        ["Label": serviceName, "ProgramArguments": [broker, "--daemon"],
+         "MachServices": [serviceName: true], "DialAwakeProtocolVersion": version,
+         "StandardOutPath": "/dev/null", "StandardErrorPath": "/dev/null"]
+    }
 }
 
 /// Pure refusal policy; neither the tests nor these decisions register a daemon.
@@ -81,6 +87,17 @@ enum AwakeBrokerPolicy {
             && permissions == (directory ? 0o40755 : 0o100644)
     }
     static func compatible(_ configuration: [String: Any]) -> Bool {
-        NSDictionary(dictionary: configuration).isEqual(to: DialAwakeBrokerInfo.launchConfiguration)
+        installedVersion(configuration) == DialAwakeBrokerInfo.protocolVersion
+    }
+    /// The version of a configuration Dial itself installed, current or older; nil for a
+    /// newer (downgrade) or any altered configuration, which installation never replaces.
+    static func installedVersion(_ configuration: [String: Any]) -> Int? {
+        // A plist boolean also bridges to Int; only a real number is a version.
+        guard let number = configuration["DialAwakeProtocolVersion"] as? NSNumber,
+              CFGetTypeID(number) == CFNumberGetTypeID(), let version = number as? Int,
+              (1...DialAwakeBrokerInfo.protocolVersion).contains(version),
+              NSDictionary(dictionary: configuration)
+                .isEqual(to: DialAwakeBrokerInfo.launchConfiguration(version: version)) else { return nil }
+        return version
     }
 }

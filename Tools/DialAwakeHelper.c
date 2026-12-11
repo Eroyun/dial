@@ -5,10 +5,15 @@
  * Errors: error baseline|enable|restore. stopped is emitted only after verified
  * restoration. Missing persisted key in a valid dictionary + kernel false is
  * accepted; restoration leaves an explicit false key. NULL dictionary is unknown.
- * SIGKILL, helper crash or machine failure cannot guarantee restoration. This is
- * no service, recovery journal, or protection against other root writers.
+ * Ownership marker: a root-only file written durably before the first enable and
+ * removed only after verified restoration. SIGKILL, helper crash, shutdown or
+ * machine failure can leave sleep disabled; the next session (holding the lock)
+ * restores it only when that marker proves the leftover is Dial's. Without a
+ * marker a disabled baseline is someone else's and is refused, never changed.
+ * No protection against other root writers.
  * DIAL_AWAKE_TESTING uses only fixed files in a disposable test cwd (state,
- * behavior, owner, writes, lock); it never invokes pmset or reads power settings.
+ * behavior, owner, writes, lock, marker); it never invokes pmset or reads power
+ * settings.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
@@ -34,6 +39,8 @@
 #ifdef DIAL_AWAKE_TESTING
 #define LOCK_PATH "lock"
 #define LOCK_UID getuid()
+#define MARKER_PATH "marker"
+#define MARKER_DIR "."
 #define START_MS 500
 #define HEARTBEAT_MS 1000
 #define READBACK_MS 200
@@ -41,6 +48,9 @@
 #else
 #define LOCK_PATH "/var/run/io.github.eroyun.dial.awake.lock"
 #define LOCK_UID 0
+/* Persistent (unlike /var/run): a leftover from shutdown survives the reboot. */
+#define MARKER_PATH "/var/db/io.github.eroyun.dial.awake.owned"
+#define MARKER_DIR "/var/db"
 #define START_MS 5000
 #define HEARTBEAT_MS 10000
 #define READBACK_MS 2000
@@ -221,6 +231,47 @@ static int acquire_lock(void) {
     if (fd >= 0) close(fd);
     return -1; /* Never unlink the shared lock inode. */
 }
+/* -1 present but not provably ours (refuse, never touch); 0 absent; 1 ours. */
+static int marker_state(void) {
+    struct stat s;
+    if (lstat(MARKER_PATH, &s) != 0) return errno == ENOENT ? 0 : -1;
+    return S_ISREG(s.st_mode) && s.st_uid == LOCK_UID && (s.st_mode & 077) == 0
+        && s.st_nlink == 1 ? 1 : -1;
+}
+static int sync_directory(void) {
+    int fd = open(MARKER_DIR, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    int ok = fsync(fd) == 0;
+    close(fd);
+    return ok;
+}
+/* Durable before the first enable, so any disabled state Dial causes is marked. */
+static int write_marker(void) {
+    static const char text[] = "dial keep-awake session\n";
+    int fd = open(MARKER_PATH, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return 0;
+    int ok = write(fd, text, sizeof(text) - 1) == (ssize_t)(sizeof(text) - 1)
+        && (fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0);
+    close(fd);
+    if (ok && sync_directory()) return 1;
+    unlink(MARKER_PATH);
+    return 0;
+}
+static int remove_marker(void) {
+    if (unlink(MARKER_PATH) != 0 && errno != ENOENT) return 0;
+    (void)sync_directory(); /* A resurrected marker over a false baseline is harmless. */
+    return 1;
+}
+/* Called with the lock held, so no live session can be mistaken for a leftover.
+ * Returns 1 when nothing of Dial's is left (restored if needed); 0 to refuse. */
+static int recover_leftover(void) {
+    int marker = marker_state();
+    if (marker <= 0) return marker == 0;
+    int state = read_state();
+    if (state < 0) return 0;
+    if (state != 0 && (!write_state(0) || read_state() != 0)) return 0;
+    return remove_marker();
+}
 static int connect_gui(const char *path) {
     struct sockaddr_un address = {.sun_family = AF_UNIX};
     if (path[0] != '/' || strlen(path) >= sizeof(address.sun_path)) return 0;
@@ -271,8 +322,8 @@ int main(int argc, char **argv) {
     struct kevent event;
     EV_SET(&event, owner_pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
     if (kevent(queue, &event, 1, NULL, 0, NULL) < 0 || !owner_alive()) goto done;
-    if (!connect_gui(argv[2]) || (lock = acquire_lock()) < 0 || read_state() != 0 ||
-        !send_line("ready\n")) goto done;
+    if (!connect_gui(argv[2]) || (lock = acquire_lock()) < 0 || !recover_leftover() ||
+        read_state() != 0 || !send_line("ready\n")) goto done;
     uint64_t deadline = milliseconds() + START_MS;
     for (;;) {
         if (interrupted || !owner_alive() || milliseconds() >= deadline) goto done;
@@ -285,7 +336,9 @@ int main(int argc, char **argv) {
     if (!owner_alive() || interrupted || read_state() != 0) goto done;
     heartbeat = milliseconds();
     if (stopping()) goto done;
-    owned = 1; error = "enable";
+    error = "enable";
+    if (!write_marker()) goto done;
+    owned = 1;
     if (!write_state(1) || read_state() != 1 || stopping() || !send_line("active\n")) {
         if (session_ended) { result = 0; error = NULL; }
         goto done;
@@ -312,7 +365,8 @@ int main(int argc, char **argv) {
 done:
     if (error) { char line[32]; snprintf(line, sizeof(line), "error %s\n", error); send_line(line); }
     if (owned) {
-        if (write_state(0) && read_state() == 0) send_line("stopped\n");
+        /* A failed restore keeps the marker, so the next session can recover. */
+        if (write_state(0) && read_state() == 0) { remove_marker(); send_line("stopped\n"); }
         else { send_line("error restore\n"); result = 1; }
     }
     if (channel >= 0) close(channel);

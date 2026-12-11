@@ -3,7 +3,8 @@
 
 Run: python3 Tests/DialAwakeHelperTests.py -v
 The test build uses fixed fixture filenames inside temporary cwd directories;
-state is persisted/kernel (0/1, persisted -1 = absent, -2 = malformed).
+state is persisted/kernel (0/1, persisted -1 = absent, -2 = malformed);
+"marker" stands in for the root-only ownership marker.
 Timers are shortened at compile time (start/child .5s, heartbeat 1s, monitor .2s).
 No root access, installed service, pmset execution or power-setting reads occur.
 """
@@ -21,8 +22,13 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def write_marker(path):
+    (path / "marker").touch(mode=0o600)
+    (path / "marker").chmod(0o600)
+
+
 class Session:
-    def __init__(self, test, state="0 0\n", behavior="ok\n", lock=None):
+    def __init__(self, test, state="0 0\n", behavior="ok\n", lock=None, marker=False):
         self.directory = tempfile.TemporaryDirectory(prefix="dial-awake-", dir="/tmp")
         test.addCleanup(self.directory.cleanup)
         self.path = Path(self.directory.name)
@@ -30,6 +36,8 @@ class Session:
             (self.path / name).write_text(contents)
         if lock:
             lock(self.path)
+        if marker:
+            write_marker(self.path)
         self.owner = subprocess.Popen(["/bin/sleep", "60"])
         test.addCleanup(self.close)
         self.server = socket.socket(socket.AF_UNIX)
@@ -93,6 +101,9 @@ class Session:
         test.assertEqual(self.process.returncode, code, (stdout, stderr))
         test.assertEqual(stdout + stderr, b"")
 
+    def marked(self):
+        return (self.path / "marker").exists()
+
     def writes(self):
         p = self.path / "writes"
         return [tuple(map(int, line.split())) for line in p.read_text().splitlines()] if p.exists() else []
@@ -130,6 +141,7 @@ class HelperTests(unittest.TestCase):
         self.assertEqual((s.path / "state").read_text(), "0 0\n")
         self.assertEqual([v for v, _ in s.writes()], [1, 0])
         self.assertEqual((s.path / "lock").stat().st_ino, inode)
+        self.assertFalse(s.marked())
 
     def test_eof_restores(self):
         s = Session(self); s.start(self)
@@ -232,6 +244,7 @@ class HelperTests(unittest.TestCase):
                 self.assertEqual(s.line(), "error restore"); s.finish(self, 1)
                 self.assertNotIn(b"stopped", s.buffer)
                 self.assertEqual((s.path / "state").read_text(), "1 1\n")
+                self.assertTrue(s.marked())
                 for _, pid in s.writes():
                     with self.assertRaises(ProcessLookupError): os.kill(pid, 0)
 
@@ -279,8 +292,10 @@ class HelperTests(unittest.TestCase):
     def test_stop_during_hung_enable_cancels_then_restores(self):
         s = Session(self, behavior="hang-enable\n")
         self.assertEqual(s.line(), "ready"); s.send(b"start\n"); s.wait_writes(1)
+        self.assertTrue(s.marked())
         s.send(b"stop\n")
         self.assertEqual(s.line(), "stopped"); s.finish(self)
+        self.assertFalse(s.marked())
         for _, pid in s.writes():
             with self.assertRaises(ProcessLookupError): os.kill(pid, 0)
 
@@ -319,10 +334,97 @@ class HelperTests(unittest.TestCase):
             second.communicate(timeout=2)
             self.assertEqual(second.returncode, 1)
             self.assertEqual([v for v, _ in s.writes()], [1])
+            self.assertTrue(s.marked())
         finally:
             if second.poll() is None: second.kill()
             second.communicate()
         s.send(b"stop\n"); self.assertEqual(s.line(), "stopped"); s.finish(self)
+
+    def test_marker_is_durable_before_first_enable(self):
+        s = Session(self, behavior="hang-enable\n")
+        self.assertEqual(s.line(), "ready")
+        self.assertFalse(s.marked())
+        s.send(b"start\n"); s.wait_writes(1)
+        self.assertTrue(s.marked())
+        self.assertEqual((s.path / "marker").stat().st_mode & 0o777, 0o600)
+        s.send(b"stop\n"); self.assertEqual(s.line(), "stopped"); s.finish(self)
+        self.assertFalse(s.marked())
+
+    def test_killed_session_leftover_is_recovered_by_next_session(self):
+        s = Session(self); s.start(self)
+        s.process.kill(); s.process.communicate()
+        self.assertEqual((s.path / "state").read_text(), "1 1\n")
+        self.assertTrue(s.marked())
+        s.connection.close()
+        s.process = s.launch(self.binary)
+        s.connection, _ = s.server.accept(); s.connection.setblocking(False); s.buffer = b""
+        s.start(self)
+        self.assertTrue(s.marked())
+        s.send(b"stop\n"); self.assertEqual(s.line(), "stopped"); s.finish(self)
+        self.assertEqual([v for v, _ in s.writes()], [1, 0, 1, 0])
+        self.assertEqual((s.path / "state").read_text(), "0 0\n")
+        self.assertFalse(s.marked())
+
+    def test_marked_leftover_is_restored_before_ready(self):
+        # 1 0: persisted true after a reboot or power reset with kernel false.
+        for state in ("1 1\n", "1 0\n"):
+            with self.subTest(state=state):
+                s = Session(self, state=state, marker=True)
+                self.assertEqual(s.line(), "ready")
+                self.assertEqual([v for v, _ in s.writes()], [0])
+                self.assertFalse(s.marked())
+                self.assertEqual((s.path / "state").read_text(), "0 0\n")
+                s.send(b"start\n"); self.assertEqual(s.line(), "active")
+                s.send(b"stop\n"); self.assertEqual(s.line(), "stopped"); s.finish(self)
+                self.assertEqual([v for v, _ in s.writes()], [0, 1, 0])
+
+    def test_stale_marker_over_normal_sleep_is_cleared_without_writes(self):
+        for state in ("0 0\n", "-1 0\n"):
+            with self.subTest(state=state):
+                s = Session(self, state=state, marker=True)
+                self.assertEqual(s.line(), "ready")
+                self.assertEqual(s.writes(), [])
+                self.assertFalse(s.marked())
+                s.send(b"start\n"); self.assertEqual(s.line(), "active")
+                s.send(b"stop\n"); self.assertEqual(s.line(), "stopped"); s.finish(self)
+
+    def test_unmarked_disabled_sleep_is_never_changed(self):
+        for state in ("1 1\n", "1 0\n"):
+            with self.subTest(state=state):
+                s = Session(self, state=state)
+                self.assertEqual(s.line(), "error baseline"); s.finish(self, 1)
+                self.assertEqual(s.writes(), [])
+                self.assertEqual((s.path / "state").read_text(), state)
+
+    def test_marked_unknown_or_failed_recovery_is_refused_and_keeps_marker(self):
+        for state, behavior, writes in (("-2 0\n", "ok\n", []), ("0 1\n", "ok\n", []),
+                                        ("1 1\n", "fail-restore\n", [0]),
+                                        ("1 1\n", "noop-restore\n", [0])):
+            with self.subTest(state=state, behavior=behavior):
+                s = Session(self, state=state, behavior=behavior, marker=True)
+                self.assertEqual(s.line(), "error baseline"); s.finish(self, 1)
+                self.assertEqual([v for v, _ in s.writes()], writes)
+                self.assertEqual((s.path / "state").read_text(), state)
+                self.assertTrue(s.marked())
+
+    def test_unsafe_marker_is_refused_and_untouched(self):
+        def symlink(path):
+            (path / "target").write_text("preserve")
+            (path / "marker").symlink_to(path / "target")
+        def unsafe_mode(path):
+            (path / "marker").touch(mode=0o644)
+            (path / "marker").chmod(0o644)
+        def hardlink(path):
+            (path / "target").touch(mode=0o600)
+            os.link(path / "target", path / "marker")
+        for marker in (symlink, unsafe_mode, hardlink, lambda p: (p / "marker").mkdir()):
+            with self.subTest(marker=marker):
+                s = Session(self, state="1 1\n", lock=marker)
+                self.assertEqual(s.line(), "error baseline"); s.finish(self, 1)
+                self.assertEqual(s.writes(), [])
+                self.assertTrue(os.path.lexists(s.path / "marker"))
+                if marker is symlink:
+                    self.assertEqual((s.path / "target").read_text(), "preserve")
 
     def test_check_is_read_only_and_classifies_baseline(self):
         with tempfile.TemporaryDirectory(prefix="dial-awake-check-", dir="/tmp") as directory:
@@ -350,6 +452,28 @@ class HelperTests(unittest.TestCase):
                                             capture_output=True, timeout=2)
                     self.assertEqual(result.returncode, 1)
                     self.assertEqual(list(Path(directory).iterdir()), [])
+
+
+class PayloadVersionTests(unittest.TestCase):
+    """Installed helpers are only replaced when protocolVersion changes."""
+
+    def test_helper_changes_are_versioned(self):
+        import hashlib, re
+        files = ("Tools/DialAwakeHelper.c", "Tools/DialAwakeBroker.swift",
+                 "Sources/Dial/AwakeBrokerProtocol.swift",
+                 "Resources/io.github.eroyun.dial.awake.plist")
+        digest = hashlib.sha256()
+        for name in files:
+            digest.update(name.encode() + b"\0" + (ROOT / name).read_bytes() + b"\0")
+        version = re.search(r"static let protocolVersion = (\d+)\n",
+                            (ROOT / files[2]).read_text()).group(1)
+        actual = f"{version} {digest.hexdigest()}\n"
+        recorded = (ROOT / "Tools/DialAwakePayload.version").read_text()
+        self.assertEqual(recorded, actual,
+            "The keep-awake helper payload changed. Installed helpers only update when "
+            "DialAwakeBrokerInfo.protocolVersion changes (one admin prompt per bump). "
+            "Bump it if this change must reach existing installs, then record the line "
+            "above in Tools/DialAwakePayload.version.")
 
 
 if __name__ == "__main__":
