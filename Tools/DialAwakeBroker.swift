@@ -122,8 +122,10 @@ private func readFile(_ path: String, maximum: Int) throws -> Data {
     return result
 }
 
-/// Never replaces an existing inode. Temporary files are created in the trusted root directory.
-private func publish(_ data: Data, to path: String, mode: mode_t) throws {
+/// Never replaces an existing inode unless `replacing` names a file already validated by
+/// the caller; then it is swapped out atomically and removed. Temporary files are created
+/// in the trusted root directory.
+private func publish(_ data: Data, to path: String, mode: mode_t, replacing: Bool = false) throws {
     let temporary = URL(fileURLWithPath: path).deletingLastPathComponent().path + "/.install-" + UUID().uuidString
     let fd = open(temporary, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
     try require(fd >= 0)
@@ -138,7 +140,7 @@ private func publish(_ data: Data, to path: String, mode: mode_t) throws {
         }
     }
     try require(fchown(fd, 0, 0) == 0 && fchmod(fd, mode) == 0 && fsync(fd) == 0)
-    try require(renamex_np(temporary, path, UInt32(RENAME_EXCL)) == 0)
+    try require(renamex_np(temporary, path, UInt32(replacing ? RENAME_SWAP : RENAME_EXCL)) == 0)
 }
 
 private func launchctl(_ arguments: [String]) throws -> Bool {
@@ -165,19 +167,92 @@ private func installedPayloadRequirement() throws -> Data {
     return approved
 }
 
-private func validatePlist() throws {
+/// nil when no launch configuration is installed. A newer (downgrade) or altered one is
+/// incompatible and never replaced.
+private func installedVersion() throws -> Int? {
+    if try absent(Info.plist) { return nil }
     try trusted(Info.plist)
     let data = try readFile(Info.plist, maximum: 65536)
     let plist = try PropertyListSerialization.propertyList(from: data, format: nil)
     guard let dictionary = plist as? [String: Any],
-          dictionary["DialAwakeProtocolVersion"] as? Int == Info.protocolVersion else { throw Refusal.incompatible }
-    try require(AwakeBrokerPolicy.compatible(dictionary))
+          let version = AwakeBrokerPolicy.installedVersion(dictionary) else { throw Refusal.incompatible }
+    return version
+}
+
+private func validatePlist() throws {
+    guard try installedVersion() == Info.protocolVersion else { throw Refusal.incompatible }
 }
 
 private func installedRequirement() throws -> Data {
     let approved = try installedPayloadRequirement()
     try validatePlist()
     return approved
+}
+
+private typealias Payload = [(name: String, data: Data, mode: mode_t)]
+
+/// A complete, verified payload directory under the trusted parent, not yet live.
+private func stage(_ payload: Payload, brokerHash: Data, workerHash: Data) throws -> String {
+    let staging = "/Library/PrivilegedHelperTools/.dial-awake-" + UUID().uuidString
+    try require(mkdir(staging, 0o700) == 0)
+    do {
+        try require(chown(staging, 0, 0) == 0 && chmod(staging, 0o700) == 0)
+        for item in payload { try publish(item.data, to: staging + "/" + item.name, mode: item.mode) }
+        try require(signingHash(staticCode(staging + "/DialAwakeBroker")) == brokerHash)
+        try require(signingHash(staticCode(staging + "/DialAwakeHelper")) == workerHash)
+        try require(chmod(staging, 0o755) == 0)
+        return staging
+    } catch {
+        try? FileManager.default.removeItem(atPath: staging)
+        throw error
+    }
+}
+
+private func stopService() throws {
+    let target = "system/" + Info.serviceName
+    guard try launchctl(["print", target]) else { return }
+    _ = try launchctl(["bootout", target])
+    for _ in 0..<50 {
+        if try !launchctl(["print", target]) { return }
+        usleep(100_000)
+    }
+    throw Refusal.unsafe
+}
+
+/// True when a complete installed payload is not this app's, for example version 1 files
+/// left without a launch configuration. Partial directories go through legacy repair.
+private func installedPayloadDiffers(brokerHash: Data, workerHash: Data) throws -> Bool {
+    guard try !absent(Info.helperDirectory),
+          try [Info.broker, Info.worker, Info.requirement].allSatisfy({ try !absent($0) }) else { return false }
+    try trusted(Info.helperDirectory, directory: true)
+    try trusted(Info.broker, executable: true)
+    try trusted(Info.worker, executable: true)
+    return try signingHash(staticCode(Info.broker)) != brokerHash
+        || signingHash(staticCode(Info.worker)) != workerHash
+}
+
+/// Replaces an installation made by an older Dial. Only the signer that installed it may
+/// replace it. The service is stopped first: a version 2 or later broker passes launchd's
+/// SIGTERM to a running helper, which restores sleep (a version 1 broker does not, so its
+/// helper may be left running or killed without a marker). Then the payload and, last, the launch configuration are each swapped atomically. A
+/// crash at any point leaves an older configuration, which the next setup upgrades again;
+/// a current configuration therefore always has a current payload.
+private func upgrade(_ payload: Payload, brokerHash: Data, workerHash: Data, snapshot: String) throws {
+    if try !absent(Info.helperDirectory) {
+        let old = try installedPayloadRequirement()
+        _ = try staticCode(snapshot, requirement: requirement(old))
+        let names = try FileManager.default.contentsOfDirectory(atPath: Info.helperDirectory)
+        try require(Set(names) == Set(payload.map(\.name)))
+        let staging = try stage(payload, brokerHash: brokerHash, workerHash: workerHash)
+        // After the swap the staging path holds the old payload; it is removed either way.
+        defer { try? FileManager.default.removeItem(atPath: staging) }
+        try stopService()
+        try require(renamex_np(staging, Info.helperDirectory, UInt32(RENAME_SWAP)) == 0)
+    } else {
+        try stopService()
+    }
+    let plist = try PropertyListSerialization.data(fromPropertyList: Info.launchConfiguration, format: .xml, options: 0)
+    try publish(plist, to: Info.plist, mode: 0o644, replacing: !absent(Info.plist))
 }
 
 private func install(snapshot: String) throws {
@@ -209,25 +284,25 @@ private func install(snapshot: String) throws {
     let helpers = snapshot + "/Contents/Helpers/"
     let brokerHash = try signingHash(staticCode(helpers + "DialAwakeBroker"))
     let workerHash = try signingHash(staticCode(helpers + "DialAwakeHelper"))
-    let payload: [(name: String, data: Data, mode: mode_t)] = [
+    let payload: Payload = [
         ("DialAwakeBroker", try readFile(helpers + "DialAwakeBroker", maximum: 32 * 1024 * 1024), 0o755),
         ("DialAwakeHelper", try readFile(helpers + "DialAwakeHelper", maximum: 32 * 1024 * 1024), 0o755),
         ("app.requirement", approved, 0o644)
     ]
+    // An older configuration, or installed files that are not this payload, are replaced
+    // (signer-checked). Never reuse old files under a current configuration.
+    let plistVersion = try installedVersion()
+    if try plistVersion.map({ $0 < Info.protocolVersion }) ?? false
+        || installedPayloadDiffers(brokerHash: brokerHash, workerHash: workerHash) {
+        try upgrade(payload, brokerHash: brokerHash, workerHash: workerHash, snapshot: snapshot)
+    }
     let plistMissing = try absent(Info.plist)
-    if !plistMissing { try validatePlist() }
 
     if try absent(Info.helperDirectory) {
         // Publish the entire payload in one exclusive rename. A crash before that
         // cannot leave a partly installed live directory.
-        let staging = "/Library/PrivilegedHelperTools/.dial-awake-" + UUID().uuidString
-        try require(mkdir(staging, 0o700) == 0)
+        let staging = try stage(payload, brokerHash: brokerHash, workerHash: workerHash)
         defer { try? FileManager.default.removeItem(atPath: staging) }
-        try require(chown(staging, 0, 0) == 0 && chmod(staging, 0o700) == 0)
-        for item in payload { try publish(item.data, to: staging + "/" + item.name, mode: item.mode) }
-        try require(signingHash(staticCode(staging + "/DialAwakeBroker")) == brokerHash)
-        try require(signingHash(staticCode(staging + "/DialAwakeHelper")) == workerHash)
-        try require(chmod(staging, 0o755) == 0)
         if renamex_np(staging, Info.helperDirectory, UInt32(RENAME_EXCL)) != 0 {
             // Another installer may have won. Validate it below; never replace it.
             try require(errno == EEXIST || errno == ENOTEMPTY)
@@ -262,7 +337,7 @@ private func install(snapshot: String) throws {
     }
     let old = try installedPayloadRequirement()
     _ = try staticCode(snapshot, requirement: requirement(old))
-    // A complete compatible installation, including active code, is reused.
+    // A complete installation of exactly this payload, including active code, is reused.
     if plistMissing {
         let plist = try PropertyListSerialization.data(fromPropertyList: Info.launchConfiguration, format: .xml, options: 0)
         do { try publish(plist, to: Info.plist, mode: 0o644) }
@@ -288,11 +363,24 @@ private final class Broker: NSObject, NSXPCListenerDelegate {
     let signingRequirement: String
     var active: Session?
     var pending: (session: Session, socket: String, reply: (Int32) -> Void)?
+    var stopping = false
     init(approved: Data) throws {
         var text: CFString?
         try require(SecRequirementCopyString(requirement(approved), [], &text) == errSecSuccess)
         guard let text else { throw Refusal.unsafe }
         signingRequirement = text as String
+    }
+    /// launchd's SIGTERM (bootout, upgrade, shutdown): the helper runs in its own process
+    /// group, so pass the signal on and give it time to restore sleep before exiting.
+    func shutdown() -> Never {
+        var child: Process?
+        queue.sync {
+            stopping = true
+            child = active?.process
+            if let waiting = pending { pending = nil; waiting.reply(1) }
+        }
+        if let child { _ = AwakeBrokerPolicy.terminate(child, within: Info.helperStopSeconds) }
+        exit(0)
     }
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
         guard AwakeBrokerPolicy.peer(uid: connection.effectiveUserIdentifier,
@@ -320,7 +408,7 @@ private final class Session: NSObject, DialAwakeBrokerProtocol {
     func version(withReply reply: @escaping (Int) -> Void) { reply(Info.protocolVersion) }
     func beginSession(socketPath: String, withReply reply: @escaping (Int32) -> Void) {
         broker.queue.async {
-            guard self.valid, AwakeBrokerPolicy.socketPath(socketPath) else { reply(1); return }
+            guard self.valid, !self.broker.stopping, AwakeBrokerPolicy.socketPath(socketPath) else { reply(1); return }
             if self.broker.active != nil {
                 guard self.broker.active !== self, self.broker.pending == nil else { reply(2); return }
                 self.broker.pending = (self, socketPath, reply)
@@ -335,7 +423,7 @@ private final class Session: NSObject, DialAwakeBrokerProtocol {
             pid: connection.processIdentifier, consoleUID: consoleUID())
     }
     private func start(_ socketPath: String, reply: @escaping (Int32) -> Void) {
-        guard valid, let connection else { reply(1); return }
+        guard valid, !broker.stopping, let connection else { reply(1); return }
         do {
             try trusted(Info.worker, executable: true)
             let process = Process()
@@ -371,7 +459,7 @@ private final class Session: NSObject, DialAwakeBrokerProtocol {
                 self.broker.pending = nil
                 pending.reply(1)
             }
-            if let process = self.process, process.isRunning { process.terminate() }
+            if let process = self.process { AwakeBrokerPolicy.signalHelper(process) }
         }
     }
 }
@@ -394,8 +482,12 @@ private struct DialAwakeBroker {
                 let listener = NSXPCListener(machServiceName: Info.serviceName)
                 listener.setConnectionCodeSigningRequirement(broker.signingRequirement)
                 listener.delegate = broker
+                signal(SIGTERM, SIG_IGN)
+                let termination = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
+                termination.setEventHandler { broker.shutdown() }
+                termination.resume()
                 listener.resume()
-                withExtendedLifetime((listener, broker)) { RunLoop.current.run() }
+                withExtendedLifetime((listener, broker, termination)) { RunLoop.current.run() }
             default: throw Refusal.unsafe
             }
         } catch Refusal.incompatible { exit(78) }

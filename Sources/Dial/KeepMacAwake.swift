@@ -19,6 +19,11 @@ final class KeepMacAwake {
     /// The helper's ownership file shows the leftover is Dial's own, so starting a session
     /// lets the helper restore it first, with no password.
     private(set) var leftoverIsDials = false
+    /// The switch was turned on to let the helper recover Dial's own leftover.
+    private var attemptedDialsRecovery = false
+    /// That recovery failed, so the switch would only fail again: offer Restore sleep
+    /// (which also clears the marker) until sleep is seen restored.
+    private var dialsRecoveryFailed = false
     private var session: AwakeSession?
     private var screen = ScreenAwakeAssertion()
     private var terminationObserver: NSObjectProtocol?
@@ -39,17 +44,24 @@ final class KeepMacAwake {
             let dials = SleepSetting.markerPresent()
             Task { @MainActor in
                 guard let self, self.session == nil, !self.busy else { return }
-                let wasLeftOff = self.sleepLeftOff
-                self.sleepLeftOff = disabled == true
-                self.leftoverIsDials = self.sleepLeftOff && dials
-                if self.sleepLeftOff {
-                    self.enabled = false
-                    self.message = self.leftoverIsDials ? SleepSetting.dialsLeftoverMessage : SleepSetting.leftOffMessage
-                }
-                else if wasLeftOff { self.message = "Off" }
+                self.applyLeftover(disabled: disabled, markerPresent: dials)
                 done?(disabled)
             }
         }
+    }
+
+    /// Internal for tests: the card state for a sleep-setting reading.
+    func applyLeftover(disabled: Bool?, markerPresent: Bool) {
+        if disabled == false { dialsRecoveryFailed = false }
+        let wasLeftOff = sleepLeftOff
+        sleepLeftOff = disabled == true
+        leftoverIsDials = SleepSetting.recoverableBySwitch(leftOff: sleepLeftOff, markerPresent: markerPresent,
+                                                          recoveryFailed: dialsRecoveryFailed)
+        if sleepLeftOff {
+            enabled = false
+            message = leftoverIsDials ? SleepSetting.dialsLeftoverMessage : SleepSetting.leftOffMessage
+        }
+        else if wasLeftOff { message = "Off" }
     }
 
     /// Clears a leftover `SleepDisabled` with one administrator prompt. Never runs while
@@ -75,7 +87,7 @@ final class KeepMacAwake {
     func setEnabled(_ value: Bool) {
         guard !busy, !value || SleepSetting.switchAllowed(leftOff: sleepLeftOff, dialsLeftover: leftoverIsDials) else { return }
         enabled = value
-        if value { start(allowInstallation: true) }
+        if value { attemptedDialsRecovery = leftoverIsDials; start(allowInstallation: true) }
         else if let session {
             busy = true
             message = "Restoring normal sleep…"
@@ -170,6 +182,7 @@ final class KeepMacAwake {
         case .active:
             // The helper only reports active after it restored any leftover and started cleanly.
             active = true; busy = false; sleepLeftOff = false; leftoverIsDials = false
+            attemptedDialsRecovery = false; dialsRecoveryFailed = false
             screen.hold()
             message = screen.held ? "On • no sleep, screen stays on" : "On • sleep disabled, screen may still turn off"
         case .stopped:
@@ -181,6 +194,8 @@ final class KeepMacAwake {
         case .failed(let detail):
             active = false; busy = false; enabled = false; session = nil; screen.release()
             message = detail
+            if attemptedDialsRecovery { dialsRecoveryFailed = true }
+            attemptedDialsRecovery = false
             log("keep-awake failed: \(detail)")
             // A refused start ("sleep already off") or an unverified restore can leave
             // sleep disabled; say so and offer Restore sleep instead of a dead end.
@@ -209,6 +224,12 @@ enum SleepSetting {
     /// would refuse too. A leftover of Dial's own is restored by the helper on start.
     static func switchAllowed(leftOff: Bool, dialsLeftover: Bool) -> Bool {
         !leftOff || dialsLeftover
+    }
+
+    /// Dial's own leftover is offered to the switch, unless the helper already failed to
+    /// recover it; then Restore sleep is the way out.
+    static func recoverableBySwitch(leftOff: Bool, markerPresent: Bool, recoveryFailed: Bool) -> Bool {
+        leftOff && markerPresent && !recoveryFailed
     }
 
     /// The helper's `--check` exit status: 0 false, 2 true, anything else unknown.

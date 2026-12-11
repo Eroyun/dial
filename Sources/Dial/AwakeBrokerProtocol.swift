@@ -7,7 +7,10 @@ import Foundation
 
 enum DialAwakeBrokerInfo {
     static let serviceName = "io.github.eroyun.dial.awake"
-    static let protocolVersion = 1
+    /// Installed helpers are replaced only when this changes: bump it for any helper,
+    /// broker or launch-configuration change that must reach existing installations
+    /// (each bump costs users one administrator prompt). 2: ownership marker recovery.
+    static let protocolVersion = 2
     static let application = "/Applications/Dial.app"
     static let helperDirectory = "/Library/PrivilegedHelperTools/" + serviceName
     static let broker = helperDirectory + "/DialAwakeBroker"
@@ -17,11 +20,21 @@ enum DialAwakeBrokerInfo {
     static let packagedBroker = application + "/Contents/Helpers/DialAwakeBroker"
     static let packagedWorker = application + "/Contents/Helpers/DialAwakeHelper"
     static let stagingPrefix = "/private/var/root/dial-awake."
-    static let launchConfiguration: [String: Any] = [
-        "Label": serviceName, "ProgramArguments": [broker, "--daemon"],
-        "MachServices": [serviceName: true], "DialAwakeProtocolVersion": protocolVersion,
-        "StandardOutPath": "/dev/null", "StandardErrorPath": "/dev/null"
-    ]
+    /// launchd's SIGTERM-to-SIGKILL grace (its default is system-defined), and the part of
+    /// it the broker gives a running helper to restore sleep (its pmset is bounded at 5 s).
+    static let exitTimeOut = 15
+    static let helperStopSeconds: TimeInterval = 10
+    static let launchConfiguration = launchConfiguration(version: protocolVersion)
+    /// The exact configuration each version installed, so older ones stay upgradable.
+    /// Version 2 added an explicit ExitTimeOut for the broker's helper shutdown.
+    static func launchConfiguration(version: Int) -> [String: Any] {
+        var configuration: [String: Any] = [
+            "Label": serviceName, "ProgramArguments": [broker, "--daemon"],
+            "MachServices": [serviceName: true], "DialAwakeProtocolVersion": version,
+            "StandardOutPath": "/dev/null", "StandardErrorPath": "/dev/null"]
+        if version >= 2 { configuration["ExitTimeOut"] = exitTimeOut }
+        return configuration
+    }
 }
 
 /// Pure refusal policy; neither the tests nor these decisions register a daemon.
@@ -67,6 +80,20 @@ enum AwakeBrokerPolicy {
     static func resumable(existing: Data?, expected: Data) -> Bool {
         existing == nil || existing == expected
     }
+    /// Stops a session helper the way it expects: SIGTERM makes it restore sleep and exit.
+    /// Only the helper is signalled. Process.terminate() signals its whole process group,
+    /// which would also kill a pmset the helper is running, such as its restore.
+    /// Waits at most `timeout` seconds; true when it has exited.
+    static func terminate(_ process: Process, within timeout: TimeInterval) -> Bool {
+        guard process.isRunning else { return true }
+        signalHelper(process)
+        let deadline = Date().addingTimeInterval(timeout)
+        while process.isRunning && Date() < deadline { usleep(20_000) }
+        return !process.isRunning
+    }
+    static func signalHelper(_ process: Process) {
+        if process.isRunning { kill(process.processIdentifier, SIGTERM) }
+    }
     static func peer(uid: UInt32, pid: Int32, consoleUID: UInt32?) -> Bool {
         uid != 0 && pid > 0 && consoleUID == uid
     }
@@ -80,7 +107,15 @@ enum AwakeBrokerPolicy {
         return owner == 0 && !hasACL && (directory || links == 1)
             && permissions == (directory ? 0o40755 : 0o100644)
     }
-    static func compatible(_ configuration: [String: Any]) -> Bool {
-        NSDictionary(dictionary: configuration).isEqual(to: DialAwakeBrokerInfo.launchConfiguration)
+    /// The version of a configuration Dial itself installed, current or older; nil for a
+    /// newer (downgrade) or any altered configuration, which installation never replaces.
+    static func installedVersion(_ configuration: [String: Any]) -> Int? {
+        // A plist boolean also bridges to Int; only a real number is a version.
+        guard let number = configuration["DialAwakeProtocolVersion"] as? NSNumber,
+              CFGetTypeID(number) == CFNumberGetTypeID(), let version = number as? Int,
+              (1...DialAwakeBrokerInfo.protocolVersion).contains(version),
+              NSDictionary(dictionary: configuration)
+                .isEqual(to: DialAwakeBrokerInfo.launchConfiguration(version: version)) else { return nil }
+        return version
     }
 }

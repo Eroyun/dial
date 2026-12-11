@@ -8,7 +8,8 @@
         <string>--daemon</string>
     </array>
     <key>MachServices</key><dict><key>io.github.eroyun.dial.awake</key><true/></dict>
-    <key>DialAwakeProtocolVersion</key><integer>1</integer>
+    <key>DialAwakeProtocolVersion</key><integer>2</integer>
+    <key>ExitTimeOut</key><integer>15</integer>
     <key>StandardOutPath</key><string>/dev/null</string>
     <key>StandardErrorPath</key><string>/dev/null</string>
 </dict>
