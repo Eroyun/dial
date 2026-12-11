@@ -54,8 +54,11 @@ connection, and rechecks the setting across power changes. It changes only
 `SleepDisabled`, restoring false (saving an explicit false key when it was
 previously absent); ordinary sleep timers are preserved. Helper death, a system
 crash, shutdown or an unrelated power-setting writer can prevent restoration.
-If needed, recover with `sudo pmset -a disablesleep 0`. The administrator password
-is never stored. No software can prevent shutdown from an empty battery or
+If sleep is still off while the switch is off, Dial says so and shows **Restore
+sleep**, which asks for your administrator password once and turns normal sleep
+back on (the same as `sudo pmset -a disablesleep 0`). When Dial itself left sleep
+off, it says so and the switch fixes it instead: turn it on, then off, with no
+password. The administrator password is never stored. No software can prevent shutdown from an empty battery or
 hardware failure.
 
 Dial rechecks displays after reconnect and wake, and remembers size and refresh changes made in System Settings as well as in Dial.
