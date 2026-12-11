@@ -86,9 +86,6 @@ enum AwakeBrokerPolicy {
         return owner == 0 && !hasACL && (directory || links == 1)
             && permissions == (directory ? 0o40755 : 0o100644)
     }
-    static func compatible(_ configuration: [String: Any]) -> Bool {
-        installedVersion(configuration) == DialAwakeBrokerInfo.protocolVersion
-    }
     /// The version of a configuration Dial itself installed, current or older; nil for a
     /// newer (downgrade) or any altered configuration, which installation never replaces.
     static func installedVersion(_ configuration: [String: Any]) -> Int? {

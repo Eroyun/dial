@@ -46,7 +46,9 @@
 #define READBACK_MS 200
 #define CHILD_MS 500
 #else
-#define LOCK_PATH "/var/run/io.github.eroyun.dial.awake.lock"
+/* /var/run is group-writable (daemon); in /var/db only root can unlink the lock,
+ * which is what keeps a live session from being mistaken for a leftover. */
+#define LOCK_PATH "/var/db/io.github.eroyun.dial.awake.lock"
 #define LOCK_UID 0
 /* Persistent (unlike /var/run): a leftover from shutdown survives the reboot. */
 #define MARKER_PATH "/var/db/io.github.eroyun.dial.awake.owned"

@@ -1,7 +1,8 @@
 # Keep Mac awake: helper updates and leftover recovery
 
-Design note, 2026-12-11. Covers the root side of keep-awake; the app side (the switch
-turning off on failure and the **Restore sleep** button) shipped in 0.3.4.
+Design note, 2026-12-11. Covers the root side of keep-awake. The app side (the switch
+turning off on failure, and the **Restore sleep** button) is 0.3.4, on branch
+`claude/great-mayer-aa0f6f`, which is not merged yet.
 
 ## Problem
 
@@ -27,8 +28,11 @@ sleep is Dial's own leftover.
   synced. Any disabled state Dial can cause is therefore marked.
 - **Removed** only after a restore is verified by reading the setting back. A failed
   restore keeps it.
-- **Recovered** when a new session starts. While holding the session lock (so a live
-  session can never be mistaken for a leftover) and before `ready`:
+- **Recovered** when a new session starts. While holding the session lock and before
+  `ready`. The lock moved from `/var/run`, which the `daemon` group can write, to
+  `/var/db`, where only root can unlink it. A live session therefore cannot be mistaken
+  for a leftover by a second helper. A surviving version 1 helper uses the old lock but
+  writes no marker, so a version 2 helper refuses its state instead of recovering it.
   - no marker: unchanged rules; disabled sleep is someone else's and is refused,
     never changed;
   - marker and sleep normal: stale marker (crash between restore and removal),
@@ -48,10 +52,21 @@ disabled until the next keep-awake start, or until **Restore sleep** is used.
 Leftovers from helpers before protocol 2 have no marker and still need
 **Restore sleep**.
 
-Accepted risk: if sleep was restored by hand (`pmset` or **Restore sleep**) and later
-disabled again by the user, the stale marker makes the next Dial session restore it.
-That needs a manual restore, then a manual disable, then turning on Dial's keep-awake,
-which disables sleep anyway for as long as it runs.
+Open decision: a stale marker over someone else's setting. When sleep is restored
+outside Dial (`pmset`, or 0.3.4's **Restore sleep**, which runs `pmset` only), the
+marker stays. If another tool then disables sleep before Dial's next keep-awake start,
+that start restores sleep and so changes a setting Dial did not make. It needs: a
+leftover, then a restore outside Dial, then another writer, then turning on keep-awake.
+Rarer sources: a crash between writing the marker and the first enable, or a failed
+marker removal. The main source closes if **Restore sleep** also removes the marker.
+
+Interaction with 0.3.4: that app blocks the switch and shows only **Restore sleep**
+whenever `--check` reports sleep disabled. With both merged, a leftover is cleared by
+**Restore sleep** (one administrator prompt), and the helper's own recovery runs only
+when the setting reads as persisted-on with the kernel reset (`--check` reports
+unknown). Letting the switch through when the leftover is Dial's (the marker exists:
+`/var/db` is world-readable, so the app can see the file without reading it) would
+recover without a prompt.
 
 ## Updating installed helpers
 
@@ -60,6 +75,11 @@ replaced only when it changes. It is now 2.
 
 - The app checks the broker's version. A mismatch runs setup again, which costs one
   administrator prompt per bump.
+- Setup replaces the installed files when the configuration is older, or when a
+  complete installed payload's signing hashes differ from this app's. One example is
+  version 1 files left without a configuration by an interrupted version 1 setup.
+  Otherwise they would be reused under a version 2 configuration, and the old broker
+  would refuse to start on every attempt.
 - Setup reads the installed launch configuration. Only configurations Dial installed
   are recognized (`AwakeBrokerPolicy.installedVersion`: exact shape for that version,
   numeric version 1…current). A newer version (downgrade) or an altered file is refused
@@ -69,15 +89,19 @@ replaced only when it changes. It is now 2.
      installed the helper can replace it. The old directory must hold exactly the
      three payload files.
   2. The new payload is staged and signature-checked next to the live directory.
-  3. The service is booted out, and launchd's `print` must confirm it is gone. A
-     running helper gets SIGTERM and restores sleep.
+  3. The service is booted out, and launchd's `print` must confirm it is gone.
+     Setup runs only when the app has no session. What launchd does to a helper
+     still running at bootout (SIGTERM, SIGKILL or orphaned) is unverified. A killed
+     version 1 helper leaves no marker, so its leftover needs **Restore sleep**.
   4. The payload directory is swapped atomically (`renamex_np RENAME_SWAP`), and the
      old one is deleted.
   5. Last, the launch configuration is swapped atomically.
   6. The normal setup checks run, and the service is bootstrapped.
 
-  A crash at any step leaves an older configuration, which the next setup upgrades
-  again. A current configuration therefore always comes with a current payload.
+  A crash at any step leaves an older or missing configuration, or a payload that
+  differs, and the next setup upgrades again. A partial directory under an older
+  configuration (only from installs before atomic publishing) is refused rather than
+  repaired.
 - `Tools/DialAwakePayload.version` records the version with a hash of the helper,
   broker, shared protocol file and launch plist. A test fails when they change, so
   each change needs a decision: bump the version if it must reach existing installs,
@@ -91,6 +115,8 @@ replaced only when it changes. It is now 2.
   payload version guard. The new helper tests fail against the previous helper.
 - `renamex_np(RENAME_SWAP)` was checked on this Mac's APFS data volume for both
   directories and files, without root.
+- An independent review found that a missing configuration could be paired with
+  old version 1 files. Setup now handles that case by replacing the files.
 - **Not tested on a real Mac:** the root upgrade itself (administrator prompt, bootout,
   swaps, bootstrap) and the marker under `/var/db` with real `pmset`. Both need a
   Developer ID-signed build and an administrator password.

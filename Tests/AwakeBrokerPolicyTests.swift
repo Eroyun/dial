@@ -93,14 +93,15 @@ struct AwakeBrokerPolicyTests {
         precondition(!AwakeBrokerPolicy.trusted(owner: 501, mode: 0o40755, links: 2, directory: true, hasACL: false))
         print("PASS root ownership, modes, file types, hardlinks and ACL refusal")
 
-        precondition(AwakeBrokerPolicy.compatible(DialAwakeBrokerInfo.launchConfiguration))
+        let currentVersion = DialAwakeBrokerInfo.protocolVersion
+        precondition(AwakeBrokerPolicy.installedVersion(DialAwakeBrokerInfo.launchConfiguration) == currentVersion)
         for (key, value) in [("DialAwakeProtocolVersion", DialAwakeBrokerInfo.protocolVersion + 1 as Any),
                              ("DialAwakeProtocolVersion", 1 as Any),
                              ("ProgramArguments", ["/tmp/worker", "--daemon"] as Any),
                              ("KeepAlive", true as Any)] {
             var changed = DialAwakeBrokerInfo.launchConfiguration
             changed[key] = value
-            precondition(!AwakeBrokerPolicy.compatible(changed))
+            precondition(AwakeBrokerPolicy.installedVersion(changed) != currentVersion)
         }
         let root = ProcessInfo.processInfo.environment["DIAL_TEST_ROOT"] ?? FileManager.default.currentDirectoryPath
         let data = try Data(contentsOf: URL(fileURLWithPath: root)
@@ -124,7 +125,6 @@ struct AwakeBrokerPolicyTests {
             "MachServices": ["io.github.eroyun.dial.awake": true], "DialAwakeProtocolVersion": 1,
             "StandardOutPath": "/dev/null", "StandardErrorPath": "/dev/null"]
         precondition(AwakeBrokerPolicy.installedVersion(releasedVersion1) == 1)
-        precondition(!AwakeBrokerPolicy.compatible(releasedVersion1))
         for (key, value) in [("DialAwakeProtocolVersion", current + 1 as Any), ("DialAwakeProtocolVersion", 0 as Any),
                              ("DialAwakeProtocolVersion", "1" as Any), ("DialAwakeProtocolVersion", true as Any),
                              ("ProgramArguments", ["/tmp/broker", "--daemon"] as Any), ("RunAtLoad", true as Any)] {

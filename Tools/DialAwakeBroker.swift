@@ -219,6 +219,18 @@ private func stopService() throws {
     throw Refusal.unsafe
 }
 
+/// True when a complete installed payload is not this app's, for example version 1 files
+/// left without a launch configuration. Partial directories go through legacy repair.
+private func installedPayloadDiffers(brokerHash: Data, workerHash: Data) throws -> Bool {
+    guard try !absent(Info.helperDirectory),
+          try [Info.broker, Info.worker, Info.requirement].allSatisfy({ try !absent($0) }) else { return false }
+    try trusted(Info.helperDirectory, directory: true)
+    try trusted(Info.broker, executable: true)
+    try trusted(Info.worker, executable: true)
+    return try signingHash(staticCode(Info.broker)) != brokerHash
+        || signingHash(staticCode(Info.worker)) != workerHash
+}
+
 /// Replaces an installation made by an older Dial. Only the signer that installed it may
 /// replace it. The service is stopped first (a running helper restores sleep on SIGTERM),
 /// then the payload and, last, the launch configuration are each swapped atomically. A
@@ -239,7 +251,7 @@ private func upgrade(_ payload: Payload, brokerHash: Data, workerHash: Data, sna
         try stopService()
     }
     let plist = try PropertyListSerialization.data(fromPropertyList: Info.launchConfiguration, format: .xml, options: 0)
-    try publish(plist, to: Info.plist, mode: 0o644, replacing: true)
+    try publish(plist, to: Info.plist, mode: 0o644, replacing: !absent(Info.plist))
 }
 
 private func install(snapshot: String) throws {
@@ -276,11 +288,14 @@ private func install(snapshot: String) throws {
         ("DialAwakeHelper", try readFile(helpers + "DialAwakeHelper", maximum: 32 * 1024 * 1024), 0o755),
         ("app.requirement", approved, 0o644)
     ]
+    // An older configuration, or installed files that are not this payload, are replaced
+    // (signer-checked). Never reuse old files under a current configuration.
     let plistVersion = try installedVersion()
-    let plistMissing = plistVersion == nil
-    if let plistVersion, plistVersion < Info.protocolVersion {
+    if try plistVersion.map({ $0 < Info.protocolVersion }) ?? false
+        || installedPayloadDiffers(brokerHash: brokerHash, workerHash: workerHash) {
         try upgrade(payload, brokerHash: brokerHash, workerHash: workerHash, snapshot: snapshot)
     }
+    let plistMissing = try absent(Info.plist)
 
     if try absent(Info.helperDirectory) {
         // Publish the entire payload in one exclusive rename. A crash before that
@@ -321,7 +336,7 @@ private func install(snapshot: String) throws {
     }
     let old = try installedPayloadRequirement()
     _ = try staticCode(snapshot, requirement: requirement(old))
-    // A complete compatible installation, including active code, is reused.
+    // A complete installation of exactly this payload, including active code, is reused.
     if plistMissing {
         let plist = try PropertyListSerialization.data(fromPropertyList: Info.launchConfiguration, format: .xml, options: 0)
         do { try publish(plist, to: Info.plist, mode: 0o644) }
