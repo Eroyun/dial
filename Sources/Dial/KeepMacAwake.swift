@@ -16,6 +16,9 @@ final class KeepMacAwake {
     private(set) var message = "Off"
     /// Sleep is turned off system-wide while no session of Dial's holds it.
     private(set) var sleepLeftOff = false
+    /// The helper's ownership file shows the leftover is Dial's own, so starting a session
+    /// lets the helper restore it first, with no password.
+    private(set) var leftoverIsDials = false
     private var session: AwakeSession?
     private var screen = ScreenAwakeAssertion()
     private var terminationObserver: NSObjectProtocol?
@@ -33,11 +36,16 @@ final class KeepMacAwake {
         let checker = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/DialAwakeHelper")
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let disabled = SleepSetting.disabled(checker: checker)
+            let dials = SleepSetting.markerPresent()
             Task { @MainActor in
                 guard let self, self.session == nil, !self.busy else { return }
                 let wasLeftOff = self.sleepLeftOff
                 self.sleepLeftOff = disabled == true
-                if self.sleepLeftOff { self.enabled = false; self.message = SleepSetting.leftOffMessage }
+                self.leftoverIsDials = self.sleepLeftOff && dials
+                if self.sleepLeftOff {
+                    self.enabled = false
+                    self.message = self.leftoverIsDials ? SleepSetting.dialsLeftoverMessage : SleepSetting.leftOffMessage
+                }
                 else if wasLeftOff { self.message = "Off" }
                 done?(disabled)
             }
@@ -51,7 +59,7 @@ final class KeepMacAwake {
         busy = true
         message = "Restoring normal sleep…"
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let ok = SleepSetting.runAsAdministrator("/usr/bin/pmset -a disablesleep 0")
+            let ok = SleepSetting.runAsAdministrator(SleepSetting.restoreCommand)
             Task { @MainActor in
                 guard let self else { return }
                 self.busy = false
@@ -65,7 +73,7 @@ final class KeepMacAwake {
     }
 
     func setEnabled(_ value: Bool) {
-        guard !busy, !(value && sleepLeftOff) else { return }
+        guard !busy, !value || SleepSetting.switchAllowed(leftOff: sleepLeftOff, dialsLeftover: leftoverIsDials) else { return }
         enabled = value
         if value { start(allowInstallation: true) }
         else if let session {
@@ -160,7 +168,8 @@ final class KeepMacAwake {
     func receive(_ event: AwakeSession.Event) {
         switch event {
         case .active:
-            active = true; busy = false
+            // The helper only reports active after it restored any leftover and started cleanly.
+            active = true; busy = false; sleepLeftOff = false; leftoverIsDials = false
             screen.hold()
             message = screen.held ? "On • no sleep, screen stays on" : "On • sleep disabled, screen may still turn off"
         case .stopped:
@@ -182,6 +191,25 @@ final class KeepMacAwake {
 
 enum SleepSetting {
     static let leftOffMessage = "Sleep is still turned off, so this Mac never sleeps. Restore sleep to fix it."
+    static let dialsLeftoverMessage = "An earlier Dial session left sleep off. Turn the switch on, then off, to restore it."
+    /// Written by the root helper before it turns sleep off and removed once sleep is
+    /// verified back; must match MARKER_PATH in Tools/DialAwakeHelper.c. Only root can
+    /// create it, and /var/db is readable, so its presence can be checked without root.
+    static let markerPath = "/var/db/io.github.eroyun.dial.awake.owned"
+    /// Clears the ownership file only after sleep is back, so a stale file can never
+    /// later make Dial undo a sleep setting someone else chose.
+    static let restoreCommand = "/usr/bin/pmset -a disablesleep 0 && /bin/rm -f " + markerPath
+
+    static func markerPresent(at path: String = markerPath) -> Bool {
+        var info = stat()
+        return lstat(path, &info) == 0
+    }
+
+    /// Turning the switch on is refused while sleep is left off by someone else: the helper
+    /// would refuse too. A leftover of Dial's own is restored by the helper on start.
+    static func switchAllowed(leftOff: Bool, dialsLeftover: Bool) -> Bool {
+        !leftOff || dialsLeftover
+    }
 
     /// The helper's `--check` exit status: 0 false, 2 true, anything else unknown.
     static func disabled(exitStatus: Int32) -> Bool? {
@@ -246,7 +274,7 @@ struct KeepMacAwakeCard: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 4)
-            if control.sleepLeftOff {
+            if control.sleepLeftOff && !control.leftoverIsDials {
                 Button("Restore sleep") { control.restoreSleep() }
                     .controlSize(.small).disabled(control.busy)
             } else {

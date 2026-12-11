@@ -22,6 +22,16 @@ import Foundation
         precondition(SleepSetting.disabled(checker: on) == false)
         precondition(SleepSetting.disabled(checker: directory.appendingPathComponent("missing")) == nil)
 
+        // Restore clears the helper's ownership file only after sleep is back.
+        precondition(SleepSetting.restoreCommand ==
+            "/usr/bin/pmset -a disablesleep 0 && /bin/rm -f /var/db/io.github.eroyun.dial.awake.owned")
+        // The switch is let through only for Dial's own leftover, which the helper restores.
+        precondition(SleepSetting.switchAllowed(leftOff: false, dialsLeftover: false))
+        precondition(SleepSetting.switchAllowed(leftOff: true, dialsLeftover: true))
+        precondition(!SleepSetting.switchAllowed(leftOff: true, dialsLeftover: false))
+        precondition(SleepSetting.markerPresent(at: off.path))
+        precondition(!SleepSetting.markerPresent(at: directory.appendingPathComponent("missing").path))
+
         func settle(_ control: KeepMacAwake) {
             let deadline = Date().addingTimeInterval(6)
             while control.busy && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
