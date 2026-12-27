@@ -38,15 +38,16 @@
 
 No account or internet needed.
 
-**Keep Mac awake:** turn on the switch in Dial. macOS asks for administrator
-authorization once to install its sleep helper, and once more after an update that
-changes the helper. Other toggles and app restarts do not ask again. The switch
-starts off every time Dial opens, so closing Dial always gives sleep back.
+**Keep Mac awake:** plugged in, your Mac stays awake; unplugged, it sleeps normally.
+Dial turns the switch on when it opens or when you connect the charger, and off when
+you unplug. If you turn the switch off yourself, it stays off until you turn it on.
+The first time, turn it on in Dial: macOS asks for administrator authorization once to
+install its sleep helper, and once more after an update that changes the helper.
 While it is on, nothing sleeps: the Mac, and the screen too, so macOS never turns
-the screen off and asks for your password. It works on battery with no charger,
-monitor, or other device connected. Turn the switch off before carrying the Mac in
-a bag; it keeps using battery with the lid closed. Turning it off or quitting Dial
-restores normal sleep and screen timeouts.
+the screen off and asks for your password. It works with the lid closed, for example
+when a KVM switches your monitors to another computer. You can also turn it on by hand
+on battery; then turn it off before carrying the Mac in a bag. Turning it off or
+quitting Dial restores normal sleep and screen timeouts.
 
 The helper accepts sleep-session requests only from the signed Dial app. It
 watches each session's process and heartbeat, restores sleep after a lost

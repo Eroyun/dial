@@ -57,6 +57,7 @@ enum DialApp {
         let panel = StatusPanel(displays: displays, openKeyboard: { keyboard.show() })
         let rightClick = RightClickMenu()
         Install.check()
+        KeepMacAwake.shared.startFollowingCharger()
         if CommandLine.arguments.contains("--keyboard") { keyboard.show() }
         withExtendedLifetime((keys, keyboard, panel, rightClick, capture)) { app.run() }
     }
