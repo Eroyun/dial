@@ -75,8 +75,8 @@ helper is running, such as its restore. The XPC cancel path also signals only th
 helper now.
 
 Nothing runs at boot: the broker stays on demand (no `RunAtLoad`). After a shutdown
-with keep-awake on, sleep stays off until Dial opens on the charger, which starts a
-session and so recovers it, or the user acts on the card. Leftovers from
+with keep-awake on, sleep stays off until Dial opens again. Unless the user turned the switch off,
+Dial then starts a session, which recovers it, and ends that session at once on battery. Leftovers from
 helpers before protocol 2 have no marker and need **Restore sleep**.
 
 Remaining stale-marker risk: a marker over normal sleep is cleared, without writing,

@@ -22,6 +22,8 @@ import Darwin
         var failures = 0        // how many sessions fail first
         var checks = 0
         var sessions = 0
+        var sleepOff = false    // disabled sleep with Dial's marker, until a session recovers it
+        var marker = true
     }
 
     @MainActor static func main() {
@@ -43,7 +45,7 @@ import Darwin
                         p.arguments = ["-c", helper, args[2], mode]
                         return p
                     }, report: report)
-                }, retryDelay: 0.3)
+                }, readSleep: { (world.sleepOff && world.sessions == 0, world.marker) }, retryDelay: 0.3)
         }
         func wait(_ what: String, _ condition: () -> Bool) {
             let deadline = Date().addingTimeInterval(10)
@@ -92,6 +94,19 @@ import Darwin
         away.charging = true; battery.powerChanged()
         away.charging = false; battery.powerChanged()
         wait("stayed on after the charger left") { !battery.active && !battery.busy }
+
+        // Dial's own leftover is recovered on battery too, and the switch does not stay on.
+        let crashed = World(); crashed.charging = false; crashed.sleepOff = true
+        let recovery = make(crashed)
+        recovery.startFollowingCharger()
+        wait("leftover not recovered on battery") { crashed.sessions == 1 && !recovery.busy && !recovery.enabled }
+        precondition(!recovery.sleepLeftOff && !recovery.active); pause()
+        precondition(crashed.sessions == 1, "recovery repeated itself")
+        // Someone else's disabled sleep is never touched.
+        let foreign = World(); foreign.sleepOff = true; foreign.marker = false
+        let refused = make(foreign)
+        refused.startFollowingCharger(); pause()
+        precondition(foreign.sessions == 0 && refused.sleepLeftOff && !refused.enabled)
 
         // Unplugged while the session is still starting.
         let racing = World(), race = make(racing)

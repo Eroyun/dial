@@ -58,8 +58,8 @@ previously absent); ordinary sleep timers are preserved.
 If Dial, the helper or the Mac goes down while the switch is on (a crash, forced
 quit or shutdown), sleep can stay off. Before it turns sleep off, the helper leaves
 a root-only marker, so Dial can tell its own leftover from a setting someone else
-chose. When the leftover is Dial's, Dial says so and the switch fixes it: turn it
-on, then off, with no password. Otherwise Dial shows **Restore sleep**, which asks
+chose. Dial fixes its own leftover when it next opens, with no password. If you had
+turned the switch off, Dial says so instead: turn it on, then off. Otherwise Dial shows **Restore sleep**, which asks
 for your administrator password once and turns normal sleep back on (the same as
 `sudo pmset -a disablesleep 0`). An unrelated power-setting writer can still change
 the setting. The administrator password is never stored. No software can prevent
