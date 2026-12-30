@@ -36,6 +36,10 @@ import Foundation
         precondition(SleepSetting.markerPresent(at: off.path))
         precondition(!SleepSetting.markerPresent(at: directory.appendingPathComponent("missing").path))
 
+        let suite = "dial-keep-awake-card-\(getpid())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
         func settle(_ control: KeepMacAwake) {
             let deadline = Date().addingTimeInterval(6)
             while control.busy && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
@@ -44,7 +48,7 @@ import Foundation
         }
 
         // A failed session must turn the switch off (it stayed on, claiming protection).
-        let control = KeepMacAwake()
+        let control = KeepMacAwake(defaults: defaults, onCharger: { false })
         control.setEnabled(true)
         precondition(control.enabled)
         control.receive(.failed("Keep-awake failed."))
@@ -52,7 +56,7 @@ import Foundation
         settle(control)
 
         // Setup that cannot complete (no installed helper here) also turns it back off.
-        let unavailable = KeepMacAwake()
+        let unavailable = KeepMacAwake(defaults: defaults, onCharger: { false })
         unavailable.setEnabled(true)
         precondition(unavailable.enabled)
         settle(unavailable)
@@ -60,7 +64,7 @@ import Foundation
         precondition(!unavailable.sleepLeftOff)
 
         // A Dial leftover the helper cannot recover must not loop on "turn the switch on".
-        let leftover = KeepMacAwake()
+        let leftover = KeepMacAwake(defaults: defaults, onCharger: { false })
         settle(leftover)
         leftover.applyLeftover(disabled: true, markerPresent: true)
         precondition(leftover.leftoverIsDials && leftover.message == SleepSetting.dialsLeftoverMessage)

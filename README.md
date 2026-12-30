@@ -38,15 +38,16 @@
 
 No account or internet needed.
 
-**Keep Mac awake:** turn on the switch in Dial. macOS asks for administrator
-authorization once to install its sleep helper, and once more after an update that
-changes the helper. Other toggles and app restarts do not ask again. The switch
-starts off every time Dial opens, so closing Dial always gives sleep back.
+**Keep Mac awake:** plugged in, your Mac stays awake; unplugged, it sleeps normally.
+Dial turns the switch on when it opens or when you connect the charger, and off when
+you unplug. If you turn the switch off yourself, it stays off until you turn it on.
+The first time, turn it on in Dial: macOS asks for administrator authorization once to
+install its sleep helper, and once more after an update that changes the helper.
 While it is on, nothing sleeps: the Mac, and the screen too, so macOS never turns
-the screen off and asks for your password. It works on battery with no charger,
-monitor, or other device connected. Turn the switch off before carrying the Mac in
-a bag; it keeps using battery with the lid closed. Turning it off or quitting Dial
-restores normal sleep and screen timeouts.
+the screen off and asks for your password. It works with the lid closed, for example
+when a KVM switches your monitors to another computer. You can also turn it on by hand
+on battery; then turn it off before carrying the Mac in a bag. Turning it off or
+quitting Dial restores normal sleep and screen timeouts.
 
 The helper accepts sleep-session requests only from the signed Dial app. It
 watches each session's process and heartbeat, restores sleep after a lost
@@ -57,14 +58,22 @@ previously absent); ordinary sleep timers are preserved.
 If Dial, the helper or the Mac goes down while the switch is on (a crash, forced
 quit or shutdown), sleep can stay off. Before it turns sleep off, the helper leaves
 a root-only marker, so Dial can tell its own leftover from a setting someone else
-chose. When the leftover is Dial's, Dial says so and the switch fixes it: turn it
-on, then off, with no password. Otherwise Dial shows **Restore sleep**, which asks
+chose. Dial fixes its own leftover when it next opens, with no password. If you had
+turned the switch off, Dial says so instead: turn it on, then off. Otherwise Dial shows **Restore sleep**, which asks
 for your administrator password once and turns normal sleep back on (the same as
 `sudo pmset -a disablesleep 0`). An unrelated power-setting writer can still change
 the setting. The administrator password is never stored. No software can prevent
 shutdown from an empty battery or hardware failure.
 
 Dial rechecks displays after reconnect and wake, and remembers size and refresh changes made in System Settings as well as in Dial.
+
+**Second monitor stays black:** when two monitors connect a moment apart (after a KVM
+switch, for example), the first can take all of the Mac's display capacity because it
+offers a very fast refresh rate, even if you don't use it. Dial notices the waiting
+monitor and hides that unused rate from macOS, so both come on. The first monitor may
+blink once. Your current size and refresh rate stay, nothing is written to the monitor,
+and Dial undoes the change if the first monitor doesn't come back. If you are using
+that fastest rate, Dial leaves it alone.
 
 ## Install — 4 steps, no Terminal
 

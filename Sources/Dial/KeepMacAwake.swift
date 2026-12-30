@@ -2,11 +2,15 @@ import AppKit
 import SwiftUI
 import Security
 import IOKit.pwr_mgt
+import IOKit.ps
 
-/// Nothing is saved: every launch starts with the switch off, so closing Dial gives
-/// sleep back. If sleep was left off anyway (Dial or the Mac went down while the switch
-/// was on), the card says so and offers Restore sleep. Administrator authorization
-/// belongs to the root-owned helper installation, never to a saved password or app session.
+/// Plugged in, the Mac stays awake; unplugged, it sleeps normally. Dial turns the switch on
+/// at launch or when the charger is connected, and off when it is removed, unless the user
+/// turned it off, which is remembered. Turning it on by hand while on battery works too.
+/// Quitting Dial always gives sleep back. If sleep was left off anyway (Dial or the Mac
+/// went down while the switch was on), the card says so and offers Restore sleep.
+/// Administrator authorization belongs to the root-owned helper installation, never to a
+/// saved password or app session.
 @MainActor @Observable
 final class KeepMacAwake {
     static let shared = KeepMacAwake()
@@ -27,21 +31,104 @@ final class KeepMacAwake {
     private var session: AwakeSession?
     private var screen = ScreenAwakeAssertion()
     private var terminationObserver: NSObjectProtocol?
+    private let defaults: UserDefaults
+    private let onCharger: () -> Bool
+    private let helperInstalled: (@escaping (Bool) -> Void) -> Void
+    private let makeSession: (@escaping (AwakeSession.Event) -> Void) -> AwakeSession
+    private let readSleep: () -> (disabled: Bool?, markerPresent: Bool)
+    private let retryDelay: Double
+    private var retriesLeft = 0
+    private var powerSource: CFRunLoopSource?
+    /// The session has been on the charger, so removing the charger ends it.
+    private var endsWithCharger = false
+    private var quitting = false
+    /// Not `keepAwakeEnabled`: versions before 0.3.1 left values there that must stay unread.
+    static let whileChargingKey = "keepAwakeWhileCharging"
+    /// The user's last choice; nil until they first use the switch, which counts as on.
+    private var savedChoice: Bool? { defaults.object(forKey: Self.whileChargingKey) as? Bool }
 
-    init() {
+    /// The parameters are for tests; the app uses the defaults.
+    init(defaults: UserDefaults = .standard, onCharger: @escaping () -> Bool = PowerSource.onCharger,
+         helperInstalled: @escaping (@escaping (Bool) -> Void) -> Void = AwakeBrokerClient.isInstalled,
+         makeSession: @escaping (@escaping (AwakeSession.Event) -> Void) -> AwakeSession = KeepMacAwake.helperSession,
+         readSleep: @escaping () -> (disabled: Bool?, markerPresent: Bool) = SleepSetting.read,
+         retryDelay: Double = 10) {
+        self.defaults = defaults
+        self.onCharger = onCharger
+        self.helperInstalled = helperInstalled
+        self.makeSession = makeSession
+        self.readSleep = readSleep
+        self.retryDelay = retryDelay
         terminationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
-        ) { [weak self] _ in MainActor.assumeIsolated { self?.session?.stop() } }
+        ) { [weak self] _ in MainActor.assumeIsolated { self?.quitting = true; self?.session?.stop() } }
         checkLeftover()
     }
+
+    /// Called once by the running app, never by snapshots or tests of the card.
+    func startFollowingCharger() {
+        guard powerSource == nil else { return }
+        powerSource = PowerSource.observe(self)
+        powerChanged()
+    }
+
+    /// At launch and whenever the charger is connected or removed.
+    func powerChanged() {
+        retriesLeft = 3
+        checkCharger()
+    }
+
+    /// At login the helper may not answer yet, and right after an update the previous Dial
+    /// may still be giving sleep back. Without another try the switch would stay off.
+    private func retryLater() {
+        guard retriesLeft > 0, savedChoice ?? true, onCharger() else { return }
+        retriesLeft -= 1
+        DispatchQueue.main.asyncAfter(deadline: .now() + retryDelay) { [weak self] in
+            guard let self, self.session == nil, !self.busy, self.onCharger() else { return }
+            self.checkCharger()
+        }
+    }
+
+    private func checkCharger() {
+        if session != nil { followCharger() }
+        else { checkLeftover { [weak self] _ in self?.followCharger() } }
+    }
+
+    private func followCharger() {
+        guard !busy, !quitting else { return }
+        let charging = onCharger()
+        if let session {
+            if charging { endsWithCharger = true; return }
+            guard endsWithCharger else { return }
+            busy = true
+            message = "Restoring normal sleep…"
+            log("keep-awake off: no charger")
+            session.stop()
+        } else if savedChoice ?? true {
+            guard SleepSetting.switchAllowed(leftOff: sleepLeftOff, dialsLeftover: leftoverIsDials) else { return }
+            // On battery, a leftover of Dial's still needs a session: the helper restores sleep,
+            // and the session ends as soon as it is active because no charger is there.
+            guard charging || leftoverIsDials else {
+                if !sleepLeftOff, savedChoice == true { message = Self.waitingMessage }
+                return
+            }
+            log(charging ? "keep-awake on: charger connected" : "keep-awake restoring leftover sleep on battery")
+            enabled = true
+            endsWithCharger = true
+            attemptedDialsRecovery = leftoverIsDials
+            // Never asks for a password by itself: without the helper the switch stays off.
+            start(allowInstallation: false, missingHelperMessage: savedChoice == nil ? "Off" : Self.helperNeededMessage)
+        }
+    }
+
+    nonisolated static let helperNeededMessage = "Helper setup is needed. Turn the switch on to set it up."
+    static let waitingMessage = "Off • turns on again when charging"
 
     /// Reads the system sleep setting with the bundled helper's unprivileged, read-only
     /// `--check`. Only shows the leftover state while Dial holds no session itself.
     func checkLeftover(then done: (@MainActor (Bool?) -> Void)? = nil) {
-        let checker = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/DialAwakeHelper")
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let disabled = SleepSetting.disabled(checker: checker)
-            let dials = SleepSetting.markerPresent()
+        DispatchQueue.global(qos: .utility).async { [weak self, readSleep] in
+            let (disabled, dials) = readSleep()
             Task { @MainActor in
                 guard let self, self.session == nil, !self.busy else { return }
                 self.applyLeftover(disabled: disabled, markerPresent: dials)
@@ -77,7 +164,10 @@ final class KeepMacAwake {
                 self.busy = false
                 log("keep-awake restore leftover sleep -> \(ok ? "ok" : "failed")")
                 self.checkLeftover { disabled in
-                    if disabled == false { self.message = "Off • normal sleep restored" }
+                    if disabled == false {
+                        self.message = "Off • normal sleep restored"
+                        self.followCharger()  // the leftover had kept the switch from turning on
+                    }
                     else if !ok { self.message = "Restore was cancelled. " + SleepSetting.leftOffMessage }
                 }
             }
@@ -87,6 +177,8 @@ final class KeepMacAwake {
     func setEnabled(_ value: Bool) {
         guard !busy, !value || SleepSetting.switchAllowed(leftOff: sleepLeftOff, dialsLeftover: leftoverIsDials) else { return }
         enabled = value
+        endsWithCharger = onCharger()
+        if !value { defaults.set(false, forKey: Self.whileChargingKey) }
         if value { attemptedDialsRecovery = leftoverIsDials; start(allowInstallation: true) }
         else if let session {
             busy = true
@@ -95,18 +187,19 @@ final class KeepMacAwake {
         }
     }
 
-    private func start(allowInstallation: Bool) {
+    private func start(allowInstallation: Bool, missingHelperMessage: String = KeepMacAwake.helperNeededMessage) {
         guard session == nil else { return }
         busy = true
         message = "Starting…"
-        AwakeBrokerClient.isInstalled { [weak self] available in
+        helperInstalled { [weak self] available in
             Task { @MainActor in
                 guard let self else { return }
                 if available { self.beginSession() }
                 else if allowInstallation { self.installHelper() }
                 else {
                     self.busy = false; self.enabled = false
-                    self.message = "Helper setup is needed to resume."
+                    self.message = missingHelperMessage
+                    self.retryLater()
                 }
             }
         }
@@ -167,12 +260,15 @@ final class KeepMacAwake {
     }
 
     private func beginSession() {
-        let worker = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/DialAwakeHelper")
-        let newSession = AwakeSession(helper: worker) { [weak self] event in
+        let newSession = makeSession { [weak self] event in
             Task { @MainActor in self?.receive(event) }
         }
         session = newSession
         newSession.start()
+    }
+
+    nonisolated static func helperSession(_ report: @escaping (AwakeSession.Event) -> Void) -> AwakeSession {
+        AwakeSession(helper: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/DialAwakeHelper"), report: report)
     }
 
     /// Internal for tests. Every end of a session turns the switch off, so the switch
@@ -183,11 +279,14 @@ final class KeepMacAwake {
             // The helper only reports active after it restored any leftover and started cleanly.
             active = true; busy = false; sleepLeftOff = false; leftoverIsDials = false
             attemptedDialsRecovery = false; dialsRecoveryFailed = false
+            defaults.set(true, forKey: Self.whileChargingKey)
             screen.hold()
             message = screen.held ? "On • no sleep, screen stays on" : "On • sleep disabled, screen may still turn off"
+            followCharger()  // the charger may have gone while the session was starting
         case .stopped:
             active = false; busy = false; enabled = false; session = nil; screen.release()
             message = "Off • normal sleep restored"
+            followCharger()  // or come back while it was stopping
         case .cancelled:
             active = false; busy = false; enabled = false; session = nil; screen.release()
             message = "Off"
@@ -200,7 +299,32 @@ final class KeepMacAwake {
             // A refused start ("sleep already off") or an unverified restore can leave
             // sleep disabled; say so and offer Restore sleep instead of a dead end.
             checkLeftover()
+            retryLater()
         }
+    }
+}
+
+enum PowerSource {
+    static func onCharger() -> Bool {
+        // Unknown counts as battery, so a failed reading never keeps a Mac in a bag awake.
+        guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let source = IOPSGetProvidingPowerSourceType(snapshot)?.takeUnretainedValue() else { return false }
+        return source as String == kIOPMACPowerKey
+    }
+
+    /// Calls `powerChanged` on the main run loop when the charger is connected or removed.
+    @MainActor static func observe(_ control: KeepMacAwake) -> CFRunLoopSource? {
+        // Every KeepMacAwake lives as long as its process, so the unretained pointer stays valid.
+        guard let source = IOPSCreateLimitedPowerNotification({ context in
+            guard let context else { return }
+            let control = Unmanaged<KeepMacAwake>.fromOpaque(context).takeUnretainedValue()
+            MainActor.assumeIsolated { control.powerChanged() }
+        }, Unmanaged.passUnretained(control).toOpaque())?.takeRetainedValue() else {
+            log("keep-awake cannot watch the charger")
+            return nil
+        }
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
+        return source
     }
 }
 
@@ -214,6 +338,10 @@ enum SleepSetting {
     /// Clears the ownership file only after sleep is back, so a stale file can never
     /// later make Dial undo a sleep setting someone else chose.
     static let restoreCommand = "/usr/bin/pmset -a disablesleep 0 && /bin/rm -f " + markerPath
+
+    static func read() -> (disabled: Bool?, markerPresent: Bool) {
+        (disabled(checker: Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/DialAwakeHelper")), markerPresent())
+    }
 
     static func markerPresent(at path: String = markerPath) -> Bool {
         var info = stat()
@@ -306,6 +434,6 @@ struct KeepMacAwakeCard: View {
             }
         }.padding(12).card()
         .onAppear { control.checkLeftover() }
-        .help("Keeps this Mac and its screen awake while Dial runs, so it never sleeps or locks, even with its lid closed and nothing connected. Uses battery. Turn off before carrying in a bag.")
+        .help("Keeps this Mac and its screen awake while Dial runs, so it never sleeps or locks, even with its lid closed. Turns on when charging and off on battery. Turned on by hand on battery, it uses battery: turn off before carrying in a bag.")
     }
 }
