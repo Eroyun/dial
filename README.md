@@ -67,6 +67,14 @@ shutdown from an empty battery or hardware failure.
 
 Dial rechecks displays after reconnect and wake, and remembers size and refresh changes made in System Settings as well as in Dial.
 
+**Second monitor stays black:** when two monitors connect a moment apart (after a KVM
+switch, for example), the first can take all of the Mac's display capacity because it
+offers a very fast refresh rate, even if you don't use it. Dial notices the waiting
+monitor and hides that unused rate from macOS, so both come on. The first monitor may
+blink once. Your current size and refresh rate stay, nothing is written to the monitor,
+and Dial undoes the change if the first monitor doesn't come back. If you are using
+that fastest rate, Dial leaves it alone.
+
 ## Install — 4 steps, no Terminal
 
 1. Click **[Download Dial](https://github.com/Eroyun/dial/releases/latest/download/Dial.dmg)**.

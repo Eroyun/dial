@@ -58,8 +58,10 @@ enum DialApp {
         let rightClick = RightClickMenu()
         Install.check()
         KeepMacAwake.shared.startFollowingCharger()
+        let waitingMonitor = WaitingMonitorFix()
+        waitingMonitor.start()
         if CommandLine.arguments.contains("--keyboard") { keyboard.show() }
-        withExtendedLifetime((keys, keyboard, panel, rightClick, capture)) { app.run() }
+        withExtendedLifetime((keys, keyboard, panel, rightClick, capture, waitingMonitor)) { app.run() }
     }
 
 
